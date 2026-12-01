@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">Robo Telemetry</string>
+    <string name="notification_channel_name">Telemetry Streaming</string>
+    <string name="notification_channel_desc">Persistent status notification while streaming GPS and IMU telemetry over UDP.</string>
+</resources>
