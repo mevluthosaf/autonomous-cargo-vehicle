@@ -139,18 +139,32 @@ class AdminViewModel(
     fun triggerEmergencyStop() {
         viewModelScope.launch {
             repository.triggerEmergencyStop()
-            draftFlow.update {
-                it.copy(statusBannerMessage = "ACİL DURUM (E-STOP) AKTİF! Motor sürücü kesildi.")
-            }
+                .onSuccess {
+                    draftFlow.update {
+                        it.copy(statusBannerMessage = "ACİL DURUM (E-STOP) AKTİF! Motor sürücü kesildi.")
+                    }
+                }
+                .onFailure { err ->
+                    draftFlow.update {
+                        it.copy(statusBannerMessage = "E-Stop gönderilemedi: ${err.message}")
+                    }
+                }
         }
     }
 
     fun releaseEmergencyStop() {
         viewModelScope.launch {
             repository.resetEmergencyStop()
-            draftFlow.update {
-                it.copy(statusBannerMessage = "E-Stop kaldırıldı. Otonom sürüş devam ediyor.")
-            }
+                .onSuccess {
+                    draftFlow.update {
+                        it.copy(statusBannerMessage = "E-Stop kaldırıldı. Otonom sürüş devam ediyor.")
+                    }
+                }
+                .onFailure { err ->
+                    draftFlow.update {
+                        it.copy(statusBannerMessage = "E-Stop sıfırlanamadı: ${err.message}")
+                    }
+                }
         }
     }
 }

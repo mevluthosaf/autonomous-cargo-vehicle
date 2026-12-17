@@ -1,7 +1,9 @@
 package com.example.autonomuscargoapp.domain.repository
 
 import com.example.autonomuscargoapp.domain.model.CampusStation
+import com.example.autonomuscargoapp.domain.model.ConnectionStatus
 import com.example.autonomuscargoapp.domain.model.DeliveryMission
+import com.example.autonomuscargoapp.domain.model.MqttConnectionConfig
 import com.example.autonomuscargoapp.domain.model.VehicleTelemetry
 import kotlinx.coroutines.flow.StateFlow
 
@@ -11,7 +13,11 @@ import kotlinx.coroutines.flow.StateFlow
 interface CargoVehicleRepository {
     val telemetryState: StateFlow<VehicleTelemetry>
     val missionState: StateFlow<DeliveryMission>
+    val connectionStatus: StateFlow<ConnectionStatus>
+    val connectionConfig: StateFlow<MqttConnectionConfig>
     val campusStations: List<CampusStation>
+
+    fun updateConnectionConfig(config: MqttConnectionConfig)
 
     /**
      * Başlangıç (A) ve Hedef (B) duraklarına göre routes["$startId->$endId"] rotasını yükler

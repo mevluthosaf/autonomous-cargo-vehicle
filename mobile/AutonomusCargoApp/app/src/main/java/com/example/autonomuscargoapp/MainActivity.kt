@@ -7,8 +7,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import com.example.autonomuscargoapp.data.map.SelcukCampusMapLoader
-import com.example.autonomuscargoapp.data.repository.MockGpsRepository
-import com.example.autonomuscargoapp.domain.repository.CargoVehicleRepository
+import com.example.autonomuscargoapp.data.repository.SwitchableCargoRepository
 import com.example.autonomuscargoapp.ui.admin.AdminViewModel
 import com.example.autonomuscargoapp.ui.customer.CustomerViewModel
 import com.example.autonomuscargoapp.ui.navigation.AutonomousCargoNavHost
@@ -16,10 +15,10 @@ import com.example.autonomuscargoapp.ui.theme.AutonomusCargoAppTheme
 
 class MainActivity : ComponentActivity() {
 
-    // assets/selcuk_bisiklet_yollari.json dosyasını okuyarak gerçek kampüs yollarını yükler
-    private val cargoRepository: CargoVehicleRepository by lazy {
+    // Canlı MQTT (Raspberry Pi 5) ve Simülasyon (Mock) arasında geçiş yapılabilen Repository
+    private val cargoRepository: SwitchableCargoRepository by lazy {
         val mapData = SelcukCampusMapLoader.load(applicationContext)
-        MockGpsRepository(mapData = mapData)
+        SwitchableCargoRepository(context = applicationContext, mapData = mapData)
     }
 
     private val customerViewModel: CustomerViewModel by lazy {
@@ -52,10 +51,18 @@ class MainActivity : ComponentActivity() {
         setContent {
             AutonomusCargoAppTheme {
                 AutonomousCargoNavHost(
+                    repository = cargoRepository,
                     customerViewModel = customerViewModel,
                     adminViewModel = adminViewModel
                 )
             }
         }
+    }
+
+    override fun onDestroy() {
+        if (isFinishing) {
+            cargoRepository.shutdown()
+        }
+        super.onDestroy()
     }
 }

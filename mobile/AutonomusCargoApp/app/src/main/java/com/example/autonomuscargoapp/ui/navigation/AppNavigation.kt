@@ -17,8 +17,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -27,9 +29,13 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import com.example.autonomuscargoapp.domain.model.ConnectionStatus
 import com.example.autonomuscargoapp.domain.model.UserRole
+import com.example.autonomuscargoapp.domain.repository.CargoVehicleRepository
 import com.example.autonomuscargoapp.ui.admin.AdminDashboardScreen
 import com.example.autonomuscargoapp.ui.admin.AdminViewModel
+import com.example.autonomuscargoapp.ui.components.ConnectionSettingsDialog
+import com.example.autonomuscargoapp.ui.components.ConnectionStatusBanner
 import com.example.autonomuscargoapp.ui.customer.CustomerDashboardScreen
 import com.example.autonomuscargoapp.ui.customer.CustomerViewModel
 
@@ -41,10 +47,15 @@ enum class AppNavGraph {
 
 @Composable
 fun AutonomousCargoNavHost(
+    repository: CargoVehicleRepository,
     customerViewModel: CustomerViewModel,
     adminViewModel: AdminViewModel
 ) {
     var currentGraph by rememberSaveable { mutableStateOf(AppNavGraph.ROLE_LOGIN) }
+    var showConnectionDialog by remember { mutableStateOf(false) }
+
+    val connectionStatus by repository.connectionStatus.collectAsState()
+    val connectionConfig by repository.connectionConfig.collectAsState()
 
     AnimatedContent(
         targetState = currentGraph,
@@ -53,6 +64,8 @@ fun AutonomousCargoNavHost(
         when (graph) {
             AppNavGraph.ROLE_LOGIN -> {
                 RoleSelectionLoginScreen(
+                    connectionStatus = connectionStatus,
+                    onOpenConnectionSettings = { showConnectionDialog = true },
                     onRoleSelected = { role ->
                         currentGraph = when (role) {
                             UserRole.CUSTOMER -> AppNavGraph.CUSTOMER_GRAPH
@@ -77,6 +90,17 @@ fun AutonomousCargoNavHost(
             }
         }
     }
+
+    if (showConnectionDialog) {
+        ConnectionSettingsDialog(
+            initialConfig = connectionConfig,
+            onDismiss = { showConnectionDialog = false },
+            onSave = { updated ->
+                repository.updateConnectionConfig(updated)
+                showConnectionDialog = false
+            }
+        )
+    }
 }
 
 /**
@@ -84,6 +108,8 @@ fun AutonomousCargoNavHost(
  */
 @Composable
 fun RoleSelectionLoginScreen(
+    connectionStatus: ConnectionStatus,
+    onOpenConnectionSettings: () -> Unit,
     onRoleSelected: (UserRole) -> Unit
 ) {
     Scaffold(
@@ -105,7 +131,14 @@ fun RoleSelectionLoginScreen(
                 textAlign = TextAlign.Center
             )
 
-            Spacer(modifier = Modifier.height(28.dp))
+            Spacer(modifier = Modifier.height(16.dp))
+
+            ConnectionStatusBanner(
+                status = connectionStatus,
+                onOpenSettings = onOpenConnectionSettings
+            )
+
+            Spacer(modifier = Modifier.height(24.dp))
 
             Row(
                 modifier = Modifier.fillMaxWidth(),

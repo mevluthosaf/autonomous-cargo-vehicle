@@ -1,9 +1,12 @@
 package com.example.autonomuscargoapp.data.repository
 
 import com.example.autonomuscargoapp.domain.model.CampusStation
+import com.example.autonomuscargoapp.domain.model.ConnectionState
+import com.example.autonomuscargoapp.domain.model.ConnectionStatus
 import com.example.autonomuscargoapp.domain.model.DeliveryMission
 import com.example.autonomuscargoapp.domain.model.DeliveryStatus
 import com.example.autonomuscargoapp.domain.model.GeoPoint
+import com.example.autonomuscargoapp.domain.model.MqttConnectionConfig
 import com.example.autonomuscargoapp.domain.model.PidState
 import com.example.autonomuscargoapp.domain.model.SelcukCampusMapData
 import com.example.autonomuscargoapp.domain.model.VehicleTelemetry
@@ -96,6 +99,22 @@ class MockGpsRepository(
         )
     )
     override val telemetryState: StateFlow<VehicleTelemetry> = _telemetryState.asStateFlow()
+
+    override val connectionStatus: StateFlow<ConnectionStatus> = MutableStateFlow(
+        ConnectionStatus(
+            state = ConnectionState.SIMULATION,
+            brokerLabel = "Yerel Simülasyon",
+            vehicleOnline = true
+        )
+    ).asStateFlow()
+
+    override val connectionConfig: StateFlow<MqttConnectionConfig> = MutableStateFlow(
+        MqttConnectionConfig(useLiveMqtt = false)
+    ).asStateFlow()
+
+    override fun updateConnectionConfig(config: MqttConnectionConfig) {
+        // Mock repository yalnızca simülasyon modunda çalışır.
+    }
 
     init {
         externalScope.launch {

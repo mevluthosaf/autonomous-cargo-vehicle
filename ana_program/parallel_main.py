@@ -9,6 +9,8 @@ import datetime
 # Proje Kök Dizini ve Sanal Ortam (.venv) Kontrolü
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(BASE_DIR)
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
 VENV_PYTHON = os.path.join(PROJECT_ROOT, ".venv", "bin", "python")
 
 # Eğer betik .venv dışındaki bir Python yorumlayıcısıyla çağrıldıysa, otomatik olarak .venv ile yeniden başlat:
@@ -23,6 +25,11 @@ import cv2
 import numpy as np
 import serial
 import psutil
+
+from telemetry_receiver import TelemetryClient
+from navigator import CampusMap, DeliveryStatus, MissionNavigator
+from decision_arbiter import ArbiterInput, HybridDecisionArbiter
+from mqtt_bridge import MqttBridge, MqttConfig
 
 # --- DONANIM VE SİSTEM TELEMETRİSİ (RASPBERRY PI OS) ---
 def get_rpi_telemetry():
@@ -91,6 +98,7 @@ class SharedState:
         self.final_right_pwm = 0
         self.action_state = "BAŞLATILIYOR"
         self.arduino_connected = False
+        self.admin_estop = False
 
 
 # --- PID HIZ VE YÖN KONTROLCÜSÜ ---
@@ -430,6 +438,11 @@ class YoloDetectionThread(threading.Thread):
                         if active_sign is None:
                             active_sign = f"YAVASLA ({label})"
 
+                    # 4. Yön Levhaları
+                    elif sem_type in ("SAGA_DON", "SOLA_DON"):
+                        if active_sign is None:
+                            active_sign = f"{sem_type} ({label})"
+
             kare_sayaci += 1
             if time.time() - fps_zaman >= 1.0:
                 current_fps = kare_sayaci / (time.time() - fps_zaman)
@@ -488,7 +501,8 @@ class Dashboard5Inch:
 
     def render(self, frame, road_mask, detections, road_detected, error,
                left_pwm, right_pwm, u_fps, y_fps, action_status,
-               emergency_stop, telemetry, last_sign, last_time, arduino_connected):
+               emergency_stop, telemetry, last_sign, last_time, arduino_connected,
+               gps_badge="GPS: YOK", heading_text="--", mqtt_connected=False, mission_summary="Gorev Yok"):
 
         self.canvas[:] = self.C_BG
 
@@ -629,19 +643,30 @@ class Dashboard5Inch:
         self.draw_progress_bar(p_x + 120, curr_y - 9, 135, 9, (right_pwm / 255.0) * 100, self.C_CYAN)
         curr_y += 24
 
-        # --- D. SON TESPİT EDİLEN LEVHA ---
-        cv2.putText(self.canvas, "Son Tespit:", (p_x + 14, curr_y), cv2.FONT_HERSHEY_SIMPLEX, 0.40, self.C_TEXT_MUTED, 1, cv2.LINE_AA)
-        sign_display = last_sign[:20] if last_sign else "Bekleniyor"
-        cv2.putText(self.canvas, sign_display, (p_x + 105, curr_y), cv2.FONT_HERSHEY_SIMPLEX, 0.42, self.C_ORANGE, 1, cv2.LINE_AA)
+        # --- D. SON TESPİT EDİLEN LEVHA & GPS/PUSULA ---
+        cv2.putText(self.canvas, "Son Tespit:", (p_x + 14, curr_y), cv2.FONT_HERSHEY_SIMPLEX, 0.39, self.C_TEXT_MUTED, 1, cv2.LINE_AA)
+        sign_display = last_sign[:18] if last_sign else "Bekleniyor"
+        cv2.putText(self.canvas, sign_display, (p_x + 102, curr_y), cv2.FONT_HERSHEY_SIMPLEX, 0.40, self.C_ORANGE, 1, cv2.LINE_AA)
+        curr_y += 18
+
+        gps_color = self.C_GREEN if "FIX" in gps_badge else self.C_RED
+        cv2.putText(self.canvas, f"{gps_badge} | {heading_text}", (p_x + 14, curr_y), cv2.FONT_HERSHEY_SIMPLEX, 0.37, gps_color, 1, cv2.LINE_AA)
+        curr_y += 16
+
+        cv2.putText(self.canvas, mission_summary[:32], (p_x + 14, curr_y), cv2.FONT_HERSHEY_SIMPLEX, 0.35, self.C_WHITE, 1, cv2.LINE_AA)
 
         # ==================== 3. ALT DURUM ÇUBUĞU (800x60) ====================
         b_x, b_y, b_w, b_h = 10, 410, 780, 60
         cv2.rectangle(self.canvas, (b_x, b_y), (b_x + b_w, b_y + b_h), self.C_PANEL, -1)
         cv2.rectangle(self.canvas, (b_x, b_y), (b_x + b_w, b_y + b_h), self.C_BORDER, 1)
 
-        ard_text = "[+] ARDUINO: BAGLI" if arduino_connected else "[-] ARDUINO: SIMULASYON"
+        ard_text = "[+] ARDUINO: BAGLI" if arduino_connected else "[-] ARDUINO: SIM"
         ard_color = self.C_GREEN if arduino_connected else self.C_ORANGE
-        cv2.putText(self.canvas, ard_text, (b_x + 15, b_y + 25), cv2.FONT_HERSHEY_SIMPLEX, 0.45, ard_color, 1, cv2.LINE_AA)
+        cv2.putText(self.canvas, ard_text, (b_x + 15, b_y + 25), cv2.FONT_HERSHEY_SIMPLEX, 0.43, ard_color, 1, cv2.LINE_AA)
+
+        mqtt_text = "[+] MQTT: ONLINE" if mqtt_connected else "[-] MQTT: OFFLINE"
+        mqtt_color = self.C_GREEN if mqtt_connected else self.C_ORANGE
+        cv2.putText(self.canvas, mqtt_text, (b_x + 215, b_y + 25), cv2.FONT_HERSHEY_SIMPLEX, 0.43, mqtt_color, 1, cv2.LINE_AA)
 
         time_str = datetime.datetime.now().strftime("%d.%m.%Y - %H:%M:%S")
         cv2.putText(self.canvas, time_str, (b_x + 580, b_y + 25), cv2.FONT_HERSHEY_SIMPLEX, 0.43, self.C_TEXT_MUTED, 1, cv2.LINE_AA)
@@ -652,16 +677,114 @@ class Dashboard5Inch:
         return self.canvas
 
 
-# --- 5. ANA DÖNGÜ: KARAR VERİCİ, ARDUINO VE ARAYÜZ YÖNETİMİ ---
+def build_vehicle_telemetry_payload(
+    sensor_snap,
+    sensor_stale: bool,
+    guidance,
+    decision,
+    rpi_telemetry: dict,
+    pid_controller: PIDController,
+    cargo_lid_locked: bool,
+    admin_estop: bool,
+    vision_error_px: int,
+    fallback_lat: float,
+    fallback_lon: float,
+) -> dict:
+    """Builds JSON payload matching AutonomusCargoApp's VehicleTelemetry model."""
+    has_sensor = sensor_snap is not None and not sensor_stale
+    if has_sensor and sensor_snap.gps.has_fix:
+        lat = sensor_snap.gps.lat
+        lon = sensor_snap.gps.lon
+        speed_kmh = round(sensor_snap.gps.speed_kmh, 2)
+        gps_satellites = 12 if sensor_snap.gps.accuracy_m <= 5.0 else (8 if sensor_snap.gps.accuracy_m <= 12.0 else 4)
+        gps_accuracy_m = round(sensor_snap.gps.accuracy_m, 2)
+    else:
+        lat = fallback_lat
+        lon = fallback_lon
+        speed_kmh = 0.0
+        gps_satellites = 0
+        gps_accuracy_m = 0.0
+
+    heading_deg = int(round(sensor_snap.fused_heading_deg)) % 360 if has_sensor else 0
+    pitch_deg = round(sensor_snap.imu.pitch, 1) if has_sensor else 0.0
+    roll_deg = round(sensor_snap.imu.roll, 1) if has_sensor else 0.0
+    battery_pct = int(sensor_snap.device.battery_pct) if has_sensor else 0
+    battery_temp_c = round(sensor_snap.device.temp_c, 1) if has_sensor else 0.0
+
+    # Estimate differential RPM & duty cycle from current PWM (no wheel encoders yet)
+    avg_pwm = (abs(decision.left_pwm) + abs(decision.right_pwm)) / 2.0
+    pwm_duty_pct = int(round((avg_pwm / 255.0) * 100.0))
+    left_rpm = int(round(decision.left_pwm * 1.4))
+    right_rpm = int(round(decision.right_pwm * 1.4))
+
+    # Cross-track error in cm (prefer GPS route CTE when active, else approx vision px offset)
+    cte_cm = (
+        round(guidance.cross_track_error_m * 100.0, 1)
+        if guidance.has_active_route
+        else round(vision_error_px * 0.25, 1)
+    )
+
+    return {
+        "lat": lat,
+        "lon": lon,
+        "gps_has_fix": bool(has_sensor and sensor_snap.gps.has_fix),
+        "gps_accuracy_m": gps_accuracy_m,
+        "heading_degrees": heading_deg,
+        "gps_satellites": gps_satellites,
+        "speed_kmh": speed_kmh,
+        "left_motor_rpm": left_rpm,
+        "right_motor_rpm": right_rpm,
+        "left_pwm": decision.left_pwm,
+        "right_pwm": decision.right_pwm,
+        "pwm_duty_cycle_percent": pwm_duty_pct,
+        "battery_percentage": battery_pct,
+        "battery_voltage": round(11.1 + (battery_pct / 100.0) * 1.5, 2) if battery_pct > 0 else 0.0,
+        "battery_current_amps": round(0.4 + (pwm_duty_pct / 100.0) * 5.2, 2),
+        "battery_temp_c": battery_temp_c,
+        "rpi_cpu_temp_c": round(float(rpi_telemetry["cpu_temp"]), 1),
+        "rpi_cpu_load_percent": int(round(float(rpi_telemetry["cpu_pct"]))),
+        "front_obstacle_distance_cm": 0 if "ACIL FREN" in decision.action_status else 250,
+        "imu_pitch_deg": pitch_deg,
+        "imu_roll_deg": roll_deg,
+        "cargo_lid_locked": cargo_lid_locked,
+        "pid_state": decision.pid_state,
+        "pid_kp": pid_controller.kp,
+        "pid_ki": pid_controller.ki,
+        "pid_kd": pid_controller.kd,
+        "cross_track_error_cm": cte_cm,
+        "steering_angle_deg": round(decision.steering_angle_deg, 1),
+        "distance_remaining_meters": guidance.distance_remaining_m,
+        "action_status": decision.action_status,
+        "error_codes": decision.error_codes,
+        "is_emergency_stopped": bool(admin_estop),
+        "sensor_online": has_sensor,
+        "timestamp_millis": int(time.time() * 1000),
+    }
+
+
+# --- 5. ANA DÖNGÜ: KARAR VERİCİ, SENSÖR, NAVİGASYON, MQTT VE ARAYÜZ YÖNETİMİ ---
 def main():
-    parser = argparse.ArgumentParser(description="Raspberry Pi 5 Otonom Kargo Aracı - Çift Modelli Kokpit Arayüzü")
+    parser = argparse.ArgumentParser(description="Raspberry Pi 5 Otonom Kargo Aracı - Hibrit Sürüş ve Kokpit")
     parser.add_argument("--unet", type=str, default=os.path.join(BASE_DIR, "unet_fold1.pth"),
                         help="U-Net model dosyasının yolu (.pth veya .onnx)")
     parser.add_argument("--yolo", type=str, default=os.path.join(PROJECT_ROOT, "ciktiDosyalari", "modeller", "yolo_trafik.onnx"),
                         help="YOLO model dosyasının yolu (.onnx veya .pt)")
+    parser.add_argument("--map-json", type=str, default=os.path.join(BASE_DIR, "data", "selcuk_bisiklet_yollari.json"),
+                        help="Kampüs durak ve bisiklet yolu rota JSON dosyası")
     parser.add_argument("--camera", type=int, default=0, help="Kamera ID (varsayılan: 0)")
     parser.add_argument("--video", type=str, default="", help="Test video veya resim dosyası yolu (Kamera yerine)")
     parser.add_argument("--serial-port", type=str, default="/dev/ttyUSB0", help="Arduino seri portu")
+    parser.add_argument("--udp-port", type=int, default=5005, help="Araç üstü sensör telefonu UDP portu (varsayılan: 5005)")
+    parser.add_argument("--heading-offset", type=float, default=0.0, help="Telefon montaj pusula sapma açısı (derece)")
+    parser.add_argument("--mqtt-host", type=str, default="broker.emqx.io", help="Kampüs/Bulut MQTT broker adresi")
+    parser.add_argument("--mqtt-port", type=int, default=1883, help="MQTT broker portu (1883 TCP / 8883 TLS)")
+    parser.add_argument("--mqtt-tls", action="store_true", help="MQTT bağlantısında TLS/SSL kullan")
+    parser.add_argument("--mqtt-user", type=str, default="", help="MQTT kullanıcı adı (opsiyonel)")
+    parser.add_argument("--mqtt-pass", type=str, default="", help="MQTT şifresi (opsiyonel)")
+    parser.add_argument("--vehicle-id", type=str, default="selcuk-arac-01", help="MQTT konu öneki için araç kimliği")
+    parser.add_argument("--no-mqtt", action="store_true", help="MQTT uzak bağlantısını devre dışı bırak")
+    parser.add_argument("--free-drive", action="store_true", help="Mobil görev beklemeden serbest sürüş testi yap")
+    parser.add_argument("--allow-no-sensor", action="store_true", help="Sensör telefonu bağlı değilken de sürüşe izin ver (masaüstü test)")
     parser.add_argument("--gui", action="store_true", default=True, help="5 inç Kokpit Telemetri Arayüzünü Aç (Varsayılan: Açık)")
     parser.add_argument("--no-gui", dest="gui", action="store_false", help="Arayüzü kapat, yalnızca terminal telemetrisi")
     parser.add_argument("--fullscreen", action="store_true", help="Arayüzü 5 inç ekranda tam ekran yap (Kiosk Modu)")
@@ -687,9 +810,88 @@ def main():
         arduino = None
         arduino_connected = False
 
+    # Kampüs Harita ve GPS/Pusula Navigasyon Motoru
+    campus_map = CampusMap(args.map_json)
+    navigator = MissionNavigator(campus_map=campus_map)
+    print(f"[+] Kampüs haritası yüklendi: {len(campus_map.stations)} durak, {len(campus_map.routes)} rota.")
+
+    # Araç Üstü Sensör Telefonu UDP Alıcısı
+    telemetry_client = TelemetryClient(
+        host="0.0.0.0",
+        port=args.udp_port,
+        heading_offset_deg=args.heading_offset,
+    )
+    try:
+        telemetry_client.start()
+        print(f"[+] Sensör UDP alıcısı dinliyor (0.0.0.0:{args.udp_port}, offset={args.heading_offset:+.1f}°).")
+    except OSError as exc:
+        print(f"[-] Sensör UDP soketi başlatılamadı (port {args.udp_port}): {exc}")
+
     shared_state = SharedState()
     shared_state.arduino_connected = arduino_connected
     pid = PIDController(kp=0.45, ki=0.01, kd=0.15, base_speed=150)
+    arbiter = HybridDecisionArbiter(base_speed=150, min_speed=50, max_speed=220)
+
+    # Kampüs Geneli Uzak Bağlantı (MQTT Köprüsü)
+    mqtt_bridge = None
+    if not args.no_mqtt:
+        def _handle_assign_mission(start_id: str, end_id: str):
+            ok, msg = navigator.assign_mission(start_id, end_id)
+            if ok:
+                with shared_state.lock:
+                    shared_state.admin_estop = False
+                if mqtt_bridge is not None:
+                    mqtt_bridge.publish_mission(navigator.get_mission_payload())
+            print(f"[MQTT] Görev Atama ({start_id}->{end_id}): {msg}")
+            return ok, msg
+
+        def _handle_confirm_delivery():
+            ok, msg = navigator.confirm_delivery()
+            if ok and mqtt_bridge is not None:
+                mqtt_bridge.publish_mission(navigator.get_mission_payload())
+            print(f"[MQTT] Teslimat Onayı: {msg}")
+            return ok, msg
+
+        def _handle_estop(active: bool):
+            with shared_state.lock:
+                shared_state.admin_estop = active
+            ok, msg = navigator.set_emergency_stop(active)
+            if active and arduino:
+                try:
+                    arduino.write(b"B<0,0>\n")
+                except Exception:
+                    pass
+            if mqtt_bridge is not None:
+                mqtt_bridge.publish_mission(navigator.get_mission_payload())
+            print(f"[MQTT] E-Stop ({active}): {msg}")
+            return ok, msg
+
+        def _handle_calibrate_heading(data: dict):
+            if "true_heading_deg" in data:
+                new_off = telemetry_client.heading_fuser.calibrate_to_true_heading(float(data["true_heading_deg"]))
+                return True, f"Pusula kalibre edildi. Yeni offset: {new_off:+.1f}°"
+            if "offset_deg" in data:
+                off = float(data["offset_deg"])
+                telemetry_client.heading_fuser.set_mounting_offset(off)
+                return True, f"Pusula offset ayarlandi: {off:+.1f}°"
+            return False, "Gecersiz kalibrasyon parametresi."
+
+        mqtt_cfg = MqttConfig(
+            host=args.mqtt_host,
+            port=args.mqtt_port,
+            use_tls=args.mqtt_tls,
+            username=args.mqtt_user,
+            password=args.mqtt_pass,
+            vehicle_id=args.vehicle_id,
+        )
+        mqtt_bridge = MqttBridge(
+            config=mqtt_cfg,
+            on_assign_mission=_handle_assign_mission,
+            on_confirm_delivery=_handle_confirm_delivery,
+            on_estop=_handle_estop,
+            on_calibrate_heading=_handle_calibrate_heading,
+        )
+        mqtt_bridge.start()
 
     # Kamera / Giriş Kaynağı
     cam_src = args.video if (args.video and os.path.exists(args.video)) else args.camera
@@ -702,8 +904,8 @@ def main():
     yolo_thread.start()
 
     print("=" * 65)
-    print(">>> 🚀 RASPBERRY PI 5 - 5 INCH KOKPİT ARAYÜZÜ BAŞLATILDI <<<")
-    print(">>> Kapatmak için klavyeden 'q' tuşuna basın veya Ctrl + C <<<")
+    print(">>> RASPBERRY PI 5 - HIBRIT OTONOM SURUS & KOKPIT BASLATILDI <<<")
+    print(">>> Kapatmak için 'q', Pusulayı mevcut rotaya hizalamak için 'c' <<<")
     print("=" * 65)
 
     dashboard = Dashboard5Inch(width=800, height=480)
@@ -716,8 +918,10 @@ def main():
         else:
             cv2.resizeWindow(window_name, 800, 480)
 
-    stop_sign_hold_until = 0.0
     islem_sayaci = 0
+    last_mqtt_telemetry_ts = 0.0
+    last_mqtt_mission_ts = 0.0
+    last_mission_status = ""
 
     try:
         while shared_state.running:
@@ -732,7 +936,7 @@ def main():
                 error = shared_state.error_px
                 pid_left = shared_state.pid_left
                 pid_right = shared_state.pid_right
-                emergency_stop = shared_state.emergency_stop
+                yolo_emergency = shared_state.emergency_stop
                 active_sign = shared_state.active_sign
                 speed_mult = shared_state.speed_multiplier
                 detections = list(shared_state.detections)
@@ -740,47 +944,103 @@ def main():
                 y_fps = shared_state.yolo_fps
                 last_sign = shared_state.last_detected_sign
                 last_time = shared_state.last_detected_time
+                admin_estop = shared_state.admin_estop
 
-            # --- KARAR HAKEMİ (SAFETY ARBITER) ---
-            action_status = "NORMAL"
+            # 1. Sensör Telefonu Verisini Oku (GPS + Pusula/IMU)
+            sensor_snap = telemetry_client.get_latest()
+            sensor_stale = telemetry_client.is_stale(timeout_s=2.5)
 
-            # 1. DUR Levhası Beklemesi
-            if active_sign and "DUR" in active_sign and now > stop_sign_hold_until + 6.0:
-                stop_sign_hold_until = now + 3.0
-
-            if now < stop_sign_hold_until:
-                final_left, final_right = 0, 0
-                action_status = f"DUR LEVHASI ({stop_sign_hold_until - now:.1f}s)"
-
-            # 2. Acil Engel Tespiti
-            elif emergency_stop:
-                final_left, final_right = 0, 0
-                action_status = f"ACIL FREN ({active_sign})"
-
-            # 3. Şerit Takibi
-            elif road_detected:
-                final_left = int(pid_left * speed_mult)
-                final_right = int(pid_right * speed_mult)
-                if speed_mult < 1.0:
-                    action_status = f"YAVASLA ({active_sign})"
-                else:
-                    action_status = "SERIT TAKIBI"
+            # 2. GPS + Pusula Rota Navigasyonunu Güncelle
+            if sensor_snap is not None and not sensor_stale:
+                guidance = navigator.update(
+                    lat=sensor_snap.gps.lat,
+                    lon=sensor_snap.gps.lon,
+                    fused_heading_deg=sensor_snap.fused_heading_deg,
+                    speed_mps=sensor_snap.gps.speed_mps,
+                    has_gps_fix=sensor_snap.gps.has_fix,
+                    accuracy_m=sensor_snap.gps.accuracy_m,
+                )
             else:
-                final_left, final_right = 0, 0
-                action_status = "YOL KAYIP (FREN)"
+                guidance = navigator.guidance
 
-            # Arduino'ya Gönder
-            cmd_packet = f"<{final_left},{final_right}>\n"
+            mission_status = navigator.get_status()
+
+            # 3. Hibrit Karar Hakemi (U-Net + YOLO + GPS + Pusula + E-Stop)
+            decision = arbiter.decide(
+                ArbiterInput(
+                    now=now,
+                    road_detected=road_detected,
+                    vision_error_px=error,
+                    vision_left_pwm=pid_left,
+                    vision_right_pwm=pid_right,
+                    yolo_emergency_stop=yolo_emergency,
+                    yolo_active_sign=active_sign,
+                    yolo_speed_multiplier=speed_mult,
+                    mission_status=mission_status,
+                    admin_estop=admin_estop,
+                    free_drive=args.free_drive,
+                    require_sensor=(not args.allow_no_sensor),
+                    sensor=sensor_snap,
+                    sensor_stale=sensor_stale,
+                    guidance=guidance,
+                )
+            )
+            final_left = decision.left_pwm
+            final_right = decision.right_pwm
+            action_status = decision.action_status
+
+            # 4. Arduino'ya Motor Komutu Gönder
+            cmd_packet = f"B<0,0>\n" if decision.send_hard_brake else f"<{final_left},{final_right}>\n"
             if arduino:
                 try:
                     arduino.write(cmd_packet.encode())
                 except Exception:
                     pass
 
-            # RPi 5 Sistem Verilerini Oku
-            telemetry = get_rpi_telemetry()
+            # 5. RPi 5 Sistem Verilerini Oku & MQTT Yayınla (2 Hz telemetri, 1 Hz / değişimde görev)
+            rpi_telemetry = get_rpi_telemetry()
+            mqtt_connected = mqtt_bridge.is_connected if mqtt_bridge is not None else False
+            if mqtt_bridge is not None and mqtt_connected:
+                if now - last_mqtt_telemetry_ts >= 0.5:
+                    last_mqtt_telemetry_ts = now
+                    fallback_pt = navigator.start_station.point
+                    tel_payload = build_vehicle_telemetry_payload(
+                        sensor_snap=sensor_snap,
+                        sensor_stale=sensor_stale,
+                        guidance=guidance,
+                        decision=decision,
+                        rpi_telemetry=rpi_telemetry,
+                        pid_controller=pid,
+                        cargo_lid_locked=navigator.cargo_lid_locked,
+                        admin_estop=admin_estop,
+                        vision_error_px=error,
+                        fallback_lat=fallback_pt.lat,
+                        fallback_lon=fallback_pt.lon,
+                    )
+                    mqtt_bridge.publish_telemetry(tel_payload)
 
-            # Arayüz Çizimi ve Gösterimi
+                if mission_status != last_mission_status or (now - last_mqtt_mission_ts >= 1.5):
+                    last_mission_status = mission_status
+                    last_mqtt_mission_ts = now
+                    mqtt_bridge.publish_mission(navigator.get_mission_payload())
+
+            # Kokpit Rozet Metinleri
+            if sensor_snap is not None and not sensor_stale:
+                if sensor_snap.gps.has_fix:
+                    gps_badge = f"GPS FIX +- {sensor_snap.gps.accuracy_m:.1f}m"
+                else:
+                    gps_badge = "GPS NO FIX"
+                heading_text = f"HDG {sensor_snap.fused_heading_deg:05.1f}d"
+            else:
+                gps_badge = "SENSOR STALE"
+                heading_text = "HDG ---"
+
+            mission_summary = (
+                f"{navigator.start_station.id}->{navigator.end_station.id} "
+                f"[{mission_status}] {guidance.distance_remaining_m}m"
+            )
+
+            # 6. Arayüz Çizimi ve Gösterimi
             if args.gui:
                 dash_img = dashboard.render(
                     frame=frame,
@@ -793,24 +1053,30 @@ def main():
                     u_fps=u_fps,
                     y_fps=y_fps,
                     action_status=action_status,
-                    emergency_stop=emergency_stop,
-                    telemetry=telemetry,
+                    emergency_stop=(yolo_emergency or admin_estop),
+                    telemetry=rpi_telemetry,
                     last_sign=last_sign,
                     last_time=last_time,
-                    arduino_connected=arduino_connected
+                    arduino_connected=arduino_connected,
+                    gps_badge=gps_badge,
+                    heading_text=heading_text,
+                    mqtt_connected=mqtt_connected,
+                    mission_summary=mission_summary,
                 )
 
                 cv2.imshow(window_name, dash_img)
                 key = cv2.waitKey(1) & 0xFF
                 if key == ord('q') or key == 27:  # q veya ESC
                     break
+                elif key == ord('c') and guidance.has_active_route:
+                    new_off = telemetry_client.heading_fuser.calibrate_to_true_heading(guidance.target_bearing_deg)
+                    print(f"[*] Pusula hedef rota yönüne ({guidance.target_bearing_deg:.1f}°) kalibre edildi. Offset: {new_off:+.1f}°")
 
             # Konsol Telemetrisi (Her 10 döngüde bir)
             if islem_sayaci % 10 == 0 and not args.gui:
                 print(
-                    f"[{telemetry['cpu_temp']:.1f}°C | CPU: %{telemetry['cpu_pct']:.0f}] "
-                    f"U-Net: {u_fps:4.1f}FPS | YOLO: {y_fps:4.1f}FPS | "
-                    f"{action_status:<20} | PWM: {final_left:3d}/{final_right:3d}"
+                    f"[{rpi_telemetry['cpu_temp']:.1f}°C | MQTT:{'ON' if mqtt_connected else 'OFF'} | {gps_badge} | {heading_text}] "
+                    f"U-Net:{u_fps:4.1f} YOLO:{y_fps:4.1f} | {action_status:<22} | PWM:{final_left:3d}/{final_right:3d}"
                 )
 
     except KeyboardInterrupt:
@@ -818,14 +1084,17 @@ def main():
     finally:
         shared_state.running = False
         time.sleep(0.2)
+        telemetry_client.stop()
+        if mqtt_bridge is not None:
+            mqtt_bridge.stop()
         if arduino:
             try:
-                arduino.write(b"<0,0>\n")
+                arduino.write(b"B<0,0>\n")
                 arduino.close()
             except Exception:
                 pass
         cv2.destroyAllWindows()
-        print("[+] Kokpit arayüzü ve sistem güvenle kapatıldı.")
+        print("[+] Kokpit arayüzü, sensör alıcısı ve MQTT köprüsü güvenle kapatıldı.")
 
 
 if __name__ == "__main__":
