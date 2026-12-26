@@ -685,5 +685,53 @@ class TestArbiterPowerCap(unittest.TestCase):
         self.assertLessEqual(abs(d.right_pwm), HARD_MAX_PWM)
 
 
+class TestOnnxModels(unittest.TestCase):
+    def test_unet_onnx_detects_road_mask_on_field_test(self):
+        import cv2
+        import numpy as np
+        import onnxruntime as ort
+
+        onnx_path = os.path.join(ANA_DIR, "unet_fold1.onnx")
+        img_path = os.path.join(PROJECT_ROOT, "assets", "field_test.png")
+        self.assertTrue(os.path.exists(onnx_path))
+        img = cv2.imread(img_path)
+        self.assertIsNotNone(img)
+
+        sess = ort.InferenceSession(onnx_path, providers=["CPUExecutionProvider"])
+        inp_name = sess.get_inputs()[0].name
+        rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+        arr = cv2.resize(rgb, (640, 640)).transpose(2, 0, 1).astype(np.float32) / 255.0
+        raw = sess.run(None, {inp_name: np.expand_dims(arr, axis=0)})[0].squeeze()
+        prob = 1.0 / (1.0 + np.exp(-np.clip(raw, -50, 50)))
+        road_pct = float((prob > 0.5).mean())
+        self.assertGreater(road_pct, 0.20)
+
+    def test_yolo_onnx_runs_without_ultralytics(self):
+        import cv2
+        from parallel_main import SharedState, YoloDetectionThread
+
+        yolo_path = os.path.join(PROJECT_ROOT, "ciktiDosyalari", "modeller", "yolo_trafik.onnx")
+        img_path = os.path.join(
+            PROJECT_ROOT,
+            "ciktiDosyalari",
+            "test_gorselleri",
+            "perintah-pilihan-memasuki-salah-satu-jalur-64-_jpg.rf.3a3bec5990da2df016437eb6e5a4b65f_yolo.jpg",
+        )
+        self.assertTrue(os.path.exists(yolo_path))
+        img = cv2.imread(img_path)
+        self.assertIsNotNone(img)
+
+        thread = YoloDetectionThread(SharedState(), yolo_path, conf_thresh=0.25)
+        bundle = thread._load_onnx_model()
+        dets = thread._predict_onnx(*bundle, img)
+        self.assertIsInstance(dets, list)
+        self.assertGreater(len(dets), 0)
+        x1, y1, x2, y2, conf, _cid, label = dets[0]
+        self.assertLess(x1, x2)
+        self.assertLess(y1, y2)
+        self.assertGreaterEqual(conf, 0.25)
+        self.assertTrue(bool(label))
+
+
 if __name__ == "__main__":
     unittest.main()

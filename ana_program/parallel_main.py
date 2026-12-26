@@ -418,6 +418,16 @@ class UNetTrackingThread(threading.Thread):
 
 
 # --- 3. THREAD: YOLO TRAFİK LEVHASI VE ENGEL TESPİTİ ---
+_DEFAULT_TRAFFIC_NAMES = {
+    0: "bus_stop", 1: "do_not_enter", 2: "do_not_stop", 3: "do_not_turn_l",
+    4: "do_not_turn_r", 5: "do_not_u_turn", 6: "enter_left_lane", 7: "green_light",
+    8: "left_right_lane", 9: "no_parking", 10: "parking", 11: "ped_crossing",
+    12: "ped_zebra_cross", 13: "railway_crossing", 14: "red_light", 15: "stop",
+    16: "t_intersection_l", 17: "traffic_light", 18: "u_turn", 19: "warning",
+    20: "yellow_light",
+}
+
+
 class YoloDetectionThread(threading.Thread):
     def __init__(self, shared_state, model_path, target_fps=15, conf_thresh=0.45):
         super().__init__(daemon=True)
@@ -425,6 +435,7 @@ class YoloDetectionThread(threading.Thread):
         self.model_path = model_path
         self.interval = 1.0 / target_fps
         self.conf_thresh = conf_thresh
+        self.is_onnx = str(model_path).lower().endswith(".onnx")
 
         # Sınıf Eşleştirme Sözlükleri (Roboflow 21 Sınıfı + Dinamik Engeller)
         self.STOP_KEYS = ["stop", "dur", "red_light", "kirmizi_isik", "do_not_enter", "no_entry", "railway_crossing", "girilmez"]
@@ -451,12 +462,106 @@ class YoloDetectionThread(threading.Thread):
                 return "SOLA_DON"
         return "BILGI"
 
+    @staticmethod
+    def _letterbox(img, target_w=640, target_h=640, color=(114, 114, 114)):
+        h, w = img.shape[:2]
+        scale = min(target_w / float(w), target_h / float(h))
+        new_w, new_h = int(round(w * scale)), int(round(h * scale))
+        resized = cv2.resize(img, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
+        pad_w = (target_w - new_w) / 2.0
+        pad_h = (target_h - new_h) / 2.0
+        top, bottom = int(round(pad_h - 0.1)), int(round(pad_h + 0.1))
+        left, right = int(round(pad_w - 0.1)), int(round(pad_w + 0.1))
+        padded = cv2.copyMakeBorder(resized, top, bottom, left, right, cv2.BORDER_CONSTANT, value=color)
+        return padded, scale, left, top
+
+    def _load_onnx_model(self):
+        import ast
+        import onnxruntime as ort
+
+        print(f"[*] YOLO ONNX Modeli Yükleniyor (PyTorch gerektirmez): {self.model_path}")
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = 4
+        session = ort.InferenceSession(self.model_path, opts, providers=["CPUExecutionProvider"])
+        inp = session.get_inputs()[0]
+        inp_name = inp.name
+        shape = inp.shape
+        img_h = int(shape[2]) if len(shape) >= 4 and isinstance(shape[2], int) else 640
+        img_w = int(shape[3]) if len(shape) >= 4 and isinstance(shape[3], int) else 640
+
+        names = dict(_DEFAULT_TRAFFIC_NAMES)
+        meta = session.get_modelmeta().custom_metadata_map or {}
+        if "names" in meta:
+            try:
+                parsed = ast.literal_eval(meta["names"])
+                if isinstance(parsed, dict):
+                    names = {int(k): str(v) for k, v in parsed.items()}
+                elif isinstance(parsed, list):
+                    names = {i: str(v) for i, v in enumerate(parsed)}
+            except Exception:
+                pass
+        print(f"[+] YOLO ONNX Yüklendi ({img_w}x{img_h}, {len(names)} sınıf).")
+        return session, inp_name, img_w, img_h, names
+
+    def _predict_onnx(self, session, inp_name, img_w, img_h, names, frame):
+        orig_h, orig_w = frame.shape[:2]
+        padded, scale, pad_x, pad_y = self._letterbox(frame, img_w, img_h)
+        rgb = cv2.cvtColor(padded, cv2.COLOR_BGR2RGB)
+        blob = np.expand_dims(rgb.transpose(2, 0, 1).astype(np.float32) / 255.0, axis=0)
+
+        raw = session.run(None, {inp_name: blob})[0]
+        preds = np.squeeze(raw, axis=0)
+        if preds.ndim == 2 and preds.shape[0] < preds.shape[1]:
+            preds = preds.T  # [1, 4+C, N] -> [N, 4+C]
+
+        if preds.shape[1] < 5:
+            return []
+
+        boxes_xywh = preds[:, :4]
+        class_scores = preds[:, 4:]
+        cls_ids = np.argmax(class_scores, axis=1)
+        confs = class_scores[np.arange(len(cls_ids)), cls_ids]
+
+        keep = confs >= self.conf_thresh
+        if not np.any(keep):
+            return []
+
+        boxes_xywh = boxes_xywh[keep]
+        cls_ids = cls_ids[keep]
+        confs = confs[keep]
+
+        # Convert cx,cy,w,h (letterboxed) -> x,y,w,h (original image)
+        cx, cy, bw, bh = boxes_xywh[:, 0], boxes_xywh[:, 1], boxes_xywh[:, 2], boxes_xywh[:, 3]
+        x1 = np.clip((cx - bw / 2.0 - pad_x) / scale, 0, orig_w - 1)
+        y1 = np.clip((cy - bh / 2.0 - pad_y) / scale, 0, orig_h - 1)
+        x2 = np.clip((cx + bw / 2.0 - pad_x) / scale, 0, orig_w - 1)
+        y2 = np.clip((cy + bh / 2.0 - pad_y) / scale, 0, orig_h - 1)
+
+        nms_boxes = np.stack([x1, y1, np.maximum(1.0, x2 - x1), np.maximum(1.0, y2 - y1)], axis=1).tolist()
+        indices = cv2.dnn.NMSBoxes(nms_boxes, confs.tolist(), self.conf_thresh, 0.45)
+        if len(indices) == 0:
+            return []
+
+        out = []
+        for idx in np.array(indices).flatten():
+            cid = int(cls_ids[idx])
+            out.append((
+                int(x1[idx]), int(y1[idx]), int(x2[idx]), int(y2[idx]),
+                float(confs[idx]), cid, names.get(cid, f"cls_{cid}"),
+            ))
+        return out
+
     def run(self):
+        ort_bundle = None
+        pt_model = None
         try:
-            from ultralytics import YOLO
-            print(f"[*] YOLO Modeli Yükleniyor: {self.model_path}")
-            model = YOLO(self.model_path, task="detect")
-            print("[+] YOLO Modeli Başarıyla Yüklendi.")
+            if self.is_onnx:
+                ort_bundle = self._load_onnx_model()
+            else:
+                from ultralytics import YOLO
+                print(f"[*] YOLO PyTorch Modeli Yükleniyor: {self.model_path}")
+                pt_model = YOLO(self.model_path, task="detect")
+                print("[+] YOLO Modeli Başarıyla Yüklendi.")
         except Exception as e:
             print(f"[-] YOLO modeli yüklenemedi: {e}")
             return
@@ -478,9 +583,22 @@ class YoloDetectionThread(threading.Thread):
 
             h, w = frame.shape[:2]
 
-            # YOLO Çıkarımı
-            results = model.predict(frame, conf=self.conf_thresh, imgsz=416, verbose=False)
-            
+            # YOLO Çıkarımı (ONNX Runtime veya PyTorch fallback)
+            raw_dets = []
+            if ort_bundle is not None:
+                session, inp_name, img_w, img_h, names = ort_bundle
+                raw_dets = self._predict_onnx(session, inp_name, img_w, img_h, names, frame)
+            else:
+                results = pt_model.predict(frame, conf=self.conf_thresh, imgsz=640, verbose=False)
+                if len(results) > 0 and results[0].boxes is not None:
+                    boxes = results[0].boxes
+                    names = results[0].names
+                    for box in boxes:
+                        x1, y1, x2, y2 = box.xyxy[0].cpu().numpy().astype(int)
+                        conf = float(box.conf[0].cpu().numpy())
+                        cls_id = int(box.cls[0].cpu().numpy())
+                        raw_dets.append((int(x1), int(y1), int(x2), int(y2), conf, cls_id, names.get(cls_id, f"cls_{cls_id}")))
+
             detections = []
             emergency_brake = False
             active_sign = None
@@ -491,49 +609,40 @@ class YoloDetectionThread(threading.Thread):
             corridor_x_min = int(w * 0.20)
             corridor_x_max = int(w * 0.80)
 
-            if len(results) > 0 and results[0].boxes is not None:
-                boxes = results[0].boxes
-                names = results[0].names
+            for x1, y1, x2, y2, conf, _cls_id, label in raw_dets:
+                sem_type = self._sinif_tipi_belirle(label.lower())
 
-                for box in boxes:
-                    x1, y1, x2, y2 = box.xyxy[0].cpu().numpy().astype(int)
-                    conf = float(box.conf[0].cpu().numpy())
-                    cls_id = int(box.cls[0].cpu().numpy())
-                    label = names.get(cls_id, f"cls_{cls_id}")
-                    label_lower = label.lower()
-                    sem_type = self._sinif_tipi_belirle(label_lower)
+                detections.append({
+                    'box': (x1, y1, x2, y2),
+                    'label': label,
+                    'conf': conf,
+                    'type': sem_type
+                })
 
-                    detections.append({
-                        'box': (x1, y1, x2, y2),
-                        'label': label,
-                        'conf': conf,
-                        'type': sem_type
-                    })
+                box_center_x = (x1 + x2) // 2
 
-                    box_center_x = (x1 + x2) // 2
+                # 1. Engel Durumu
+                if sem_type == "ENGEL":
+                    if y2 >= corridor_y_min and (corridor_x_min <= box_center_x <= corridor_x_max):
+                        emergency_brake = True
+                        active_sign = f"ENGEL ({label})"
 
-                    # 1. Engel Durumu
-                    if sem_type == "ENGEL":
-                        if y2 >= corridor_y_min and (corridor_x_min <= box_center_x <= corridor_x_max):
-                            emergency_brake = True
-                            active_sign = f"ENGEL ({label})"
+                # 2. Dur / Kırmızı Işık Levhası
+                elif sem_type == "DUR":
+                    box_area = (x2 - x1) * (y2 - y1)
+                    if box_area >= (w * h * 0.015):
+                        active_sign = f"DUR ({label})"
 
-                    # 2. Dur / Kırmızı Işık Levhası
-                    elif sem_type == "DUR":
-                        box_area = (x2 - x1) * (y2 - y1)
-                        if box_area >= (w * h * 0.015):
-                            active_sign = f"DUR ({label})"
+                # 3. Yavaşlama Levhaları
+                elif sem_type == "YAVASLA":
+                    speed_mult = min(speed_mult, 0.6)
+                    if active_sign is None:
+                        active_sign = f"YAVASLA ({label})"
 
-                    # 3. Yavaşlama Levhaları
-                    elif sem_type == "YAVASLA":
-                        speed_mult = min(speed_mult, 0.6)
-                        if active_sign is None:
-                            active_sign = f"YAVASLA ({label})"
-
-                    # 4. Yön Levhaları
-                    elif sem_type in ("SAGA_DON", "SOLA_DON"):
-                        if active_sign is None:
-                            active_sign = f"{sem_type} ({label})"
+                # 4. Yön Levhaları
+                elif sem_type in ("SAGA_DON", "SOLA_DON"):
+                    if active_sign is None:
+                        active_sign = f"{sem_type} ({label})"
 
             kare_sayaci += 1
             if time.time() - fps_zaman >= 1.0:
@@ -653,8 +762,10 @@ def build_vehicle_telemetry_payload(
 # --- 5. ANA DÖNGÜ: KARAR VERİCİ, SENSÖR, NAVİGASYON, MQTT VE ARAYÜZ YÖNETİMİ ---
 def main():
     parser = argparse.ArgumentParser(description="Raspberry Pi 5 Otonom Kargo Aracı - Hibrit Sürüş ve Kokpit")
-    parser.add_argument("--unet", type=str, default=os.path.join(BASE_DIR, "unet_fold1.pth"),
-                        help="U-Net model dosyasının yolu (.pth veya .onnx)")
+    default_unet_onnx = os.path.join(BASE_DIR, "unet_fold1.onnx")
+    default_unet = default_unet_onnx if os.path.exists(default_unet_onnx) else os.path.join(BASE_DIR, "unet_fold1.pth")
+    parser.add_argument("--unet", type=str, default=default_unet,
+                        help="U-Net model dosyasının yolu (.onnx önerilir, veya .pth)")
     parser.add_argument("--yolo", type=str, default=os.path.join(PROJECT_ROOT, "ciktiDosyalari", "modeller", "yolo_trafik.onnx"),
                         help="YOLO model dosyasının yolu (.onnx veya .pt)")
     parser.add_argument("--map-json", type=str, default=os.path.join(BASE_DIR, "data", "selcuk_bisiklet_yollari.json"),
