@@ -101,19 +101,18 @@ class Dashboard5Inch:
         self.height = height
         self.canvas = np.zeros((height, width, 3), dtype=np.uint8)
 
-        # High-Contrast Color Palette (BGR)
-        self.C_BG = (14, 16, 20)
-        self.C_CARD = (28, 32, 38)
-        self.C_CARD_BORDER = (78, 88, 102)
-        self.C_BAR_BG = (48, 52, 60)
-        self.C_MUTED = (190, 198, 208)
-        self.C_WHITE = (255, 255, 255)
-        self.C_BLACK = (12, 12, 14)
-        self.C_CYAN = (245, 200, 20)
-        self.C_BLUE = (245, 165, 45)
-        self.C_GREEN = (70, 225, 85)
-        self.C_ORANGE = (20, 165, 255)
-        self.C_RED = (55, 55, 245)
+        # Sleek Black Body + White Lid + Ice-Cyan EV Color Palette (BGR)
+        self.C_BG = (8, 10, 14)            # Deep obsidian black (blends with chassis)
+        self.C_CARD = (20, 23, 29)         # Dark glass card
+        self.C_CARD_BORDER = (68, 76, 88)  # Brushed silver-gray
+        self.C_BAR_BG = (38, 42, 50)
+        self.C_MUTED = (178, 186, 198)     # Cool silver
+        self.C_WHITE = (248, 250, 252)     # Pearl white (matches white cargo lid)
+        self.C_BLACK = (12, 14, 18)
+        self.C_CYAN = (245, 210, 65)       # Electric ice-cyan primary accent
+        self.C_MINT = (160, 235, 95)       # Refined mint-emerald (OK / autonomous)
+        self.C_AMBER = (30, 180, 255)      # Warm amber (reverse / caution / signs)
+        self.C_RED = (60, 60, 245)         # Signal crimson (E-Stop / danger only)
 
     def _draw_bar(self, x: int, y: int, w: int, h: int, frac: float, color: Tuple[int, int, int]) -> None:
         _draw_rounded_rect(self.canvas, x, y, x + w, y + h, self.C_BAR_BG, radius=6, thickness=-1)
@@ -159,7 +158,7 @@ class Dashboard5Inch:
             mode_title = "ACIL DUR"
             mode_text_col = self.C_WHITE
         elif control_mode == "MANUAL":
-            mode_color = self.C_CYAN
+            mode_color = self.C_WHITE
             mode_title = "MANUEL"
             mode_text_col = self.C_BLACK
         elif "FREN" in action_status or "DUR" in action_status:
@@ -167,11 +166,11 @@ class Dashboard5Inch:
             mode_title = "OTONOM"
             mode_text_col = self.C_WHITE
         elif "YAVAS" in action_status:
-            mode_color = self.C_ORANGE
+            mode_color = self.C_AMBER
             mode_title = "OTONOM"
             mode_text_col = self.C_BLACK
         else:
-            mode_color = self.C_GREEN
+            mode_color = self.C_MINT
             mode_title = "OTONOM"
             mode_text_col = self.C_BLACK
 
@@ -182,12 +181,21 @@ class Dashboard5Inch:
         # Center action banner (186..628)
         _draw_rounded_rect(self.canvas, 186, 6, 628, 56, self.C_CARD, radius=10, thickness=-1)
         _draw_rounded_rect(self.canvas, 186, 6, 628, 56, mode_color, radius=10, thickness=2)
-        clean_action = action_status.replace("OTONOM: ", "").replace("MANUEL ", "")[:24]
+        clean_action = (
+            action_status.replace("OTONOM: ", "")
+            .replace("MANUEL (", "")
+            .replace(")", "")
+            .strip()
+        )
+        if control_mode == "MANUAL" and clean_action in ("NORMAL", "YAVAS", "HIZLI"):
+            clean_action = f"{clean_action} HIZ"
+        clean_action = clean_action[:24]
         _draw_centered_text(self.canvas, clean_action, 194, 6, 620, 56, font, 0.72, self.C_WHITE, 2)
 
-        # Right big touch button (636..792)
-        _draw_rounded_rect(self.canvas, 636, 6, 792, 56, self.C_BLUE, radius=10, thickness=-1)
-        _draw_centered_text(self.canvas, "GOZLER", 636, 6, 792, 56, font, 0.74, self.C_BLACK, 2)
+        # Right big touch button (636..792) — monochrome obsidian + pearl-white rim
+        _draw_rounded_rect(self.canvas, 636, 6, 792, 56, (32, 37, 46), radius=10, thickness=-1)
+        _draw_rounded_rect(self.canvas, 636, 6, 792, 56, self.C_WHITE, radius=10, thickness=2)
+        _draw_centered_text(self.canvas, "GOZLER", 636, 6, 792, 56, font, 0.74, self.C_WHITE, 2)
 
         # ==================== 2. LEFT: CAMERA + AI OVERLAY (464x348) ====================
         cam_x, cam_y, cam_w, cam_h = 8, 64, 464, 348
@@ -202,16 +210,16 @@ class Dashboard5Inch:
             if road_mask is not None:
                 mask_scaled = cv2.resize(road_mask, (cam_w, cam_h), interpolation=cv2.INTER_NEAREST)
                 green_overlay = np.zeros_like(vis_cam)
-                green_overlay[:, :] = [0, 235, 0]
+                green_overlay[:, :] = [40, 225, 110]
                 masked_green = cv2.bitwise_and(green_overlay, green_overlay, mask=mask_scaled)
-                vis_cam = cv2.addWeighted(vis_cam, 1.0, masked_green, 0.35, 0)
+                vis_cam = cv2.addWeighted(vis_cam, 1.0, masked_green, 0.34, 0)
 
             # Danger corridor
             cv2.rectangle(
                 vis_cam,
                 (int(cam_w * 0.20), int(cam_h * 0.50)),
                 (int(cam_w * 0.80), cam_h - 4),
-                self.C_ORANGE,
+                self.C_AMBER,
                 2,
                 cv2.LINE_AA,
             )
@@ -227,7 +235,7 @@ class Dashboard5Inch:
                     b_color = self.C_RED
                     t_color = self.C_WHITE
                 elif det["type"] == "YAVASLA":
-                    b_color = self.C_ORANGE
+                    b_color = self.C_AMBER
                     t_color = self.C_BLACK
                 else:
                     b_color = self.C_CYAN
@@ -240,18 +248,19 @@ class Dashboard5Inch:
                 cv2.rectangle(vis_cam, (sx1, tag_y1), (min(cam_w, sx1 + tw + 10), tag_y1 + th + 10), b_color, -1)
                 cv2.putText(vis_cam, tag, (sx1 + 5, tag_y1 + th + 4), font, 0.58, t_color, 2, cv2.LINE_AA)
 
-            # Road centroid vector
+            # Road centroid vector (crisp white + ice-cyan)
             if road_detected:
                 target_cx = max(12, min(cam_w - 12, int(cam_w // 2 + error * scale_x)))
-                cv2.line(vis_cam, (cam_w // 2, cam_h - 12), (target_cx, cam_h // 2), (255, 80, 0), 3, cv2.LINE_AA)
-                cv2.circle(vis_cam, (target_cx, cam_h // 2), 8, self.C_RED, -1, cv2.LINE_AA)
-                cv2.circle(vis_cam, (cam_w // 2, cam_h - 12), 6, self.C_CYAN, -1, cv2.LINE_AA)
+                cv2.line(vis_cam, (cam_w // 2, cam_h - 12), (target_cx, cam_h // 2), self.C_WHITE, 3, cv2.LINE_AA)
+                cv2.circle(vis_cam, (target_cx, cam_h // 2), 8, self.C_CYAN, -1, cv2.LINE_AA)
+                cv2.circle(vis_cam, (target_cx, cam_h // 2), 8, self.C_BLACK, 1, cv2.LINE_AA)
+                cv2.circle(vis_cam, (cam_w // 2, cam_h - 12), 6, self.C_WHITE, -1, cv2.LINE_AA)
 
             self.canvas[cam_y : cam_y + cam_h, cam_x : cam_x + cam_w] = vis_cam
         else:
-            cv2.rectangle(self.canvas, (cam_x, cam_y), (cam_x + cam_w, cam_y + cam_h), (20, 24, 30), -1)
+            cv2.rectangle(self.canvas, (cam_x, cam_y), (cam_x + cam_w, cam_y + cam_h), (16, 19, 24), -1)
             _draw_centered_text(
-                self.canvas, "KAMERA BEKLENIYOR", cam_x, cam_y + 110, cam_x + cam_w, cam_y + 185, font, 0.85, self.C_ORANGE, 2
+                self.canvas, "KAMERA BEKLENIYOR", cam_x, cam_y + 110, cam_x + cam_w, cam_y + 185, font, 0.85, self.C_WHITE, 2
             )
             _draw_centered_text(
                 self.canvas, "Manuel surus aktif", cam_x, cam_y + 180, cam_x + cam_w, cam_y + 235, font, 0.66, self.C_MUTED, 2
@@ -266,28 +275,29 @@ class Dashboard5Inch:
         cv2.putText(self.canvas, "MOTOR PWM", (cx1 + 14, 92), font, 0.62, self.C_CYAN, 2, cv2.LINE_AA)
         cv2.putText(self.canvas, f"MAX {HARD_MAX_PWM}", (cx2 - 102, 92), font, 0.56, self.C_MUTED, 2, cv2.LINE_AA)
 
-        # Left motor bar (22px thick rounded bar)
-        l_col = self.C_ORANGE if left_pwm < 0 else (self.C_GREEN if left_pwm > 0 else self.C_MUTED)
+        # Left motor bar (ice-cyan forward, amber reverse)
+        l_col = self.C_AMBER if left_pwm < 0 else (self.C_CYAN if left_pwm > 0 else self.C_MUTED)
         cv2.putText(self.canvas, f"SOL {left_pwm:+4d}", (cx1 + 14, 130), font, 0.64, self.C_WHITE, 2, cv2.LINE_AA)
         self._draw_bar(cx1 + 142, 111, 156, 22, abs(left_pwm) / float(HARD_MAX_PWM), l_col)
 
-        # Right motor bar (22px thick rounded bar)
-        r_col = self.C_ORANGE if right_pwm < 0 else (self.C_GREEN if right_pwm > 0 else self.C_MUTED)
+        # Right motor bar (ice-cyan forward, amber reverse)
+        r_col = self.C_AMBER if right_pwm < 0 else (self.C_CYAN if right_pwm > 0 else self.C_MUTED)
         cv2.putText(self.canvas, f"SAG {right_pwm:+4d}", (cx1 + 14, 169), font, 0.64, self.C_WHITE, 2, cv2.LINE_AA)
         self._draw_bar(cx1 + 142, 150, 156, 22, abs(right_pwm) / float(HARD_MAX_PWM), r_col)
 
         # --- CARD B: YAPAY ZEKA (y: 194..304) ---
         _draw_rounded_rect(self.canvas, cx1, 194, cx2, 304, self.C_CARD, radius=10, thickness=-1)
         _draw_rounded_rect(self.canvas, cx1, 194, cx2, 304, self.C_CARD_BORDER, radius=10, thickness=1)
-        cv2.putText(self.canvas, f"UNET {u_fps:4.1f}", (cx1 + 14, 225), font, 0.58, self.C_GREEN, 2, cv2.LINE_AA)
+        cv2.putText(self.canvas, f"UNET {u_fps:4.1f}", (cx1 + 14, 225), font, 0.58, self.C_MINT, 2, cv2.LINE_AA)
         cv2.putText(self.canvas, f"YOLO {y_fps:4.1f}", (cx1 + 166, 225), font, 0.58, self.C_CYAN, 2, cv2.LINE_AA)
 
         err_str = f"YOL: {error:+4d} px" if road_detected else "YOL: YOK"
-        err_col = self.C_GREEN if (road_detected and abs(error) <= 30) else (self.C_ORANGE if road_detected else self.C_RED)
+        err_col = self.C_MINT if (road_detected and abs(error) <= 30) else (self.C_AMBER if road_detected else self.C_RED)
         cv2.putText(self.canvas, err_str, (cx1 + 14, 261), font, 0.64, err_col, 2, cv2.LINE_AA)
 
-        sign_txt = f"LEVHA: {last_sign[:16]}" if last_sign and last_sign != "Yok" else "LEVHA: YOK"
-        cv2.putText(self.canvas, sign_txt, (cx1 + 14, 293), font, 0.56, self.C_ORANGE, 2, cv2.LINE_AA)
+        has_sign = bool(last_sign and last_sign != "Yok")
+        sign_txt = f"LEVHA: {last_sign[:16]}" if has_sign else "LEVHA: YOK"
+        cv2.putText(self.canvas, sign_txt, (cx1 + 14, 293), font, 0.56, self.C_AMBER if has_sign else self.C_MUTED, 2, cv2.LINE_AA)
 
         # --- CARD C: SISTEM & GPS (y: 312..412) ---
         _draw_rounded_rect(self.canvas, cx1, 312, cx2, 412, self.C_CARD, radius=10, thickness=-1)
@@ -296,27 +306,29 @@ class Dashboard5Inch:
         temp_val = float(telemetry.get("cpu_temp", 0.0))
         cpu_val = float(telemetry.get("cpu_pct", 0.0))
         ram_pct = float(telemetry.get("ram_pct", 0.0))
-        t_col = self.C_GREEN if temp_val < 60.0 else (self.C_ORANGE if temp_val < 72.0 else self.C_RED)
+        t_col = self.C_WHITE if temp_val < 60.0 else (self.C_AMBER if temp_val < 72.0 else self.C_RED)
 
         cv2.putText(self.canvas, f"CPU {temp_val:.0f}C", (cx1 + 14, 347), font, 0.60, t_col, 2, cv2.LINE_AA)
-        cv2.putText(self.canvas, f"%{cpu_val:.0f}", (cx1 + 132, 347), font, 0.58, self.C_WHITE, 2, cv2.LINE_AA)
-        cv2.putText(self.canvas, f"RAM %{ram_pct:.0f}", (cx1 + 196, 347), font, 0.58, self.C_MUTED, 2, cv2.LINE_AA)
+        cv2.putText(self.canvas, f"%{cpu_val:.0f}", (cx1 + 132, 347), font, 0.58, self.C_MUTED, 2, cv2.LINE_AA)
+        cv2.putText(self.canvas, f"RAM %{ram_pct:.0f}", (cx1 + 196, 347), font, 0.58, self.C_WHITE, 2, cv2.LINE_AA)
 
         gps_ok = "FIX" in gps_badge
         gps_short = "GPS FIX" if gps_ok else "GPS YOK"
-        gps_col = self.C_GREEN if gps_ok else self.C_ORANGE
-        cv2.putText(self.canvas, f"{gps_short} | {heading_text[:10]}", (cx1 + 14, 388), font, 0.58, gps_col, 2, cv2.LINE_AA)
+        gps_col = self.C_MINT if gps_ok else self.C_MUTED
+        cv2.putText(self.canvas, gps_short, (cx1 + 14, 388), font, 0.58, gps_col, 2, cv2.LINE_AA)
+        cv2.putText(self.canvas, "|", (cx1 + 122, 388), font, 0.58, self.C_CARD_BORDER, 2, cv2.LINE_AA)
+        cv2.putText(self.canvas, heading_text[:10], (cx1 + 140, 388), font, 0.58, self.C_CYAN, 2, cv2.LINE_AA)
 
         # ==================== 4. BOTTOM STATUS PILL BAR (y: 420..474) ====================
         pills = [
-            (8, 198, "ARD: BAGLI" if arduino_connected else "ARD: SIM", self.C_GREEN if arduino_connected else self.C_RED),
-            (206, 396, "PAD: BAGLI" if gamepad_connected else "PAD: YOK", self.C_GREEN if gamepad_connected else self.C_ORANGE),
-            (404, 594, "MQTT: ON" if mqtt_connected else "MQTT: OFF", self.C_GREEN if mqtt_connected else self.C_MUTED),
-            (602, 792, datetime.datetime.now().strftime("%H:%M:%S"), self.C_CYAN),
+            (8, 198, "ARD: BAGLI" if arduino_connected else "ARD: SIM", self.C_MINT if arduino_connected else self.C_AMBER),
+            (206, 396, "PAD: BAGLI" if gamepad_connected else "PAD: YOK", self.C_CYAN if gamepad_connected else self.C_MUTED),
+            (404, 594, "MQTT: ON" if mqtt_connected else "MQTT: OFF", self.C_MINT if mqtt_connected else self.C_MUTED),
+            (602, 792, datetime.datetime.now().strftime("%H:%M:%S"), self.C_WHITE),
         ]
         for x1, x2, label, col in pills:
             _draw_rounded_rect(self.canvas, x1, 420, x2, 474, self.C_CARD, radius=10, thickness=-1)
-            _draw_rounded_rect(self.canvas, x1, 420, x2, 474, col, radius=10, thickness=2)
+            _draw_rounded_rect(self.canvas, x1, 420, x2, 474, col if col != self.C_MUTED else self.C_CARD_BORDER, radius=10, thickness=2)
             _draw_centered_text(self.canvas, label, x1, 420, x2, 474, font, 0.62, col, 2)
 
         return self.canvas
@@ -363,17 +375,34 @@ class CarsEyesRenderer:
         w, h = self.width, self.height
         bg = np.zeros((h, w, 3), dtype=np.uint8)
 
-        # Racing-red metallic car hood/roof frame (Lightning McQueen crimson in BGR)
+        # Stealth obsidian metallic black chassis body (matches all-black vehicle!)
         for y in range(h):
             t = y / float(h)
-            b = int(22 + 12 * (1.0 - t))
-            g = int(26 + 18 * (1.0 - t))
-            r = int(175 + 45 * (1.0 - t))
+            b = int(10 + 18 * (1.0 - t))
+            g = int(11 + 16 * (1.0 - t))
+            r = int(13 + 15 * (1.0 - t))
             bg[y, :] = (b, g, r)
 
-        # Glossy metallic top specular streak on roof trim
-        cv2.ellipse(bg, (w // 2, 18), (int(w * 0.44), 16), 0, 0, 360, (90, 105, 245), -1, cv2.LINE_AA)
-        bg = cv2.GaussianBlur(bg, (15, 15), 0)
+        # Subtle pearl-white top cargo lid trim strip (matches white top lid!)
+        lid_trim = np.array(
+            [
+                [0, 0],
+                [w, 0],
+                [w, 18],
+                [w // 2, 11],
+                [0, 18],
+            ],
+            dtype=np.int32,
+        )
+        cv2.fillPoly(bg, [lid_trim], (244, 247, 250), lineType=cv2.LINE_AA)
+        cv2.line(bg, (0, 18), (w // 2, 11), (150, 160, 174), 2, cv2.LINE_AA)
+        cv2.line(bg, (w // 2, 11), (w, 18), (150, 160, 174), 2, cv2.LINE_AA)
+
+        # Soft brushed-metallic sheen under the white lid edge
+        sheen = np.zeros_like(bg)
+        cv2.ellipse(sheen, (w // 2, 24), (int(w * 0.45), 14), 0, 0, 360, (120, 130, 145), -1, cv2.LINE_AA)
+        sheen = cv2.GaussianBlur(sheen, (21, 21), 0)
+        bg = cv2.addWeighted(bg, 1.0, sheen, 0.35, 0)
 
         # Classic trapezoidal curved windshield polygon
         poly = np.array(
@@ -388,10 +417,10 @@ class CarsEyesRenderer:
             dtype=np.int32,
         )
 
-        # Dark rubber windshield gasket border
-        cv2.fillPoly(bg, [poly], (25, 25, 28), lineType=cv2.LINE_AA)
-        cv2.polylines(bg, [poly], True, (18, 18, 22), 18, cv2.LINE_AA)
-        cv2.polylines(bg, [poly], True, (75, 78, 86), 4, cv2.LINE_AA)
+        # Dark rubber windshield gasket + crisp brushed silver-white outer pinstripe
+        cv2.fillPoly(bg, [poly], (18, 20, 24), lineType=cv2.LINE_AA)
+        cv2.polylines(bg, [poly], True, (12, 14, 18), 20, cv2.LINE_AA)
+        cv2.polylines(bg, [poly], True, (175, 184, 198), 3, cv2.LINE_AA)
 
         # Inner glossy white sclera windshield mask
         inner_poly = np.array(
@@ -458,22 +487,22 @@ class CarsEyesRenderer:
             target_brow = 0.85  # Strong angled serious/alert brows
             target_pupil = 0.82
             pulse = 0.5 + 0.5 * math.sin(t_now * 7.0)
-            iris_outer = (20, 25, int(175 + 65 * pulse))
-            iris_inner = (55, 110, 255)
-            iris_ring_glow = (140, 195, 255)
+            iris_outer = (25, 30, int(185 + 60 * pulse))
+            iris_inner = (75, 125, 255)
+            iris_ring_glow = (150, 200, 255)
             pill_text = "ACIL DUR"
-            pill_color = (50, 50, 245)
+            pill_color = (60, 60, 245)
         elif is_obstacle:
             target_x, target_y = 0.0, 0.12
             target_lid_top = 0.04
             target_lid_bot = 0.04
             target_brow = -0.55  # Raised startled brows
             target_pupil = 0.78
-            iris_outer = (15, 110, 220)
-            iris_inner = (60, 195, 255)
-            iris_ring_glow = (160, 230, 255)
+            iris_outer = (20, 130, 235)
+            iris_inner = (80, 210, 255)
+            iris_ring_glow = (175, 238, 255)
             pill_text = "ENGEL / DUR"
-            pill_color = (20, 165, 255)
+            pill_color = (30, 180, 255)
         elif control_mode == "AUTONOMOUS":
             if road_detected:
                 target_x = max(-1.0, min(1.0, road_error_px / 140.0))
@@ -485,11 +514,11 @@ class CarsEyesRenderer:
             target_lid_bot = 0.12  # Confident slight smile squint
             target_brow = 0.28     # Focused sporty look
             target_pupil = 1.0
-            iris_outer = (195, 105, 15)  # Deep vibrant blue (BGR)
-            iris_inner = (250, 195, 70)  # Bright sky blue (BGR)
-            iris_ring_glow = (255, 240, 190)
+            iris_outer = (210, 130, 20)   # Electric ice-cyan / storm blue (BGR)
+            iris_inner = (255, 225, 100)  # Bright luminous cyan (BGR)
+            iris_ring_glow = (255, 250, 225)
             pill_text = "OTONOM"
-            pill_color = (70, 225, 85)
+            pill_color = (160, 235, 95)
         else:
             if is_moving or abs(steering) > 0.15 or abs(throttle) > 0.15:
                 target_x = max(-1.0, min(1.0, steering))
@@ -510,11 +539,18 @@ class CarsEyesRenderer:
                 target_lid_bot = 0.10
                 target_brow = -0.05
             target_pupil = 1.05
-            iris_outer = (210, 125, 20)  # Friendly bright ocean blue
-            iris_inner = (255, 215, 95)  # Luminous cyan-blue
-            iris_ring_glow = (255, 245, 205)
-            pill_text = "GERI" if is_reversing else "MANUEL"
-            pill_color = (20, 165, 255) if is_reversing else (245, 200, 20)
+            if is_reversing:
+                iris_outer = (25, 130, 220)   # Warm amber accent while reversing
+                iris_inner = (85, 210, 255)
+                iris_ring_glow = (180, 235, 255)
+                pill_text = "GERI"
+                pill_color = (30, 180, 255)
+            else:
+                iris_outer = (195, 155, 75)   # Crisp glacier silver-blue
+                iris_inner = (252, 235, 175)
+                iris_ring_glow = (255, 252, 245)
+                pill_text = "MANUEL"
+                pill_color = (245, 248, 252)
 
         # 2. Smooth exponential interpolation
         alpha = 0.22
@@ -569,13 +605,13 @@ class CarsEyesRenderer:
             cv2.ellipse(glass, (cx - 24, cy - 26), (17, 13), -25, 0, 360, (255, 255, 255), -1, cv2.LINE_AA)
             cv2.circle(glass, (cx + 22, cy + 20), 7, (250, 250, 255), -1, cv2.LINE_AA)
 
-        # 5. Expressive Upper & Lower Eyelids (body-colored racing crimson)
+        # 5. Expressive Upper & Lower Eyelids (stealth obsidian black + brushed silver rim)
         eff_top = max(self._lid_top, blink * 0.96)
         eff_bot = max(self._lid_bot, blink * 0.25)
 
-        lid_color = (28, 32, 192)
-        lid_edge = (18, 20, 32)
-        lid_highlight = (70, 82, 235)
+        lid_color = (18, 21, 27)
+        lid_edge = (8, 10, 14)
+        lid_highlight = (170, 180, 195)
 
         top_base_y = int(68 + eff_top * 285)
         brow_dip = int(self._brow_angle * 58)
@@ -631,11 +667,11 @@ class CarsEyesRenderer:
 
         # 7. Clean bottom bezel state pill + subtle right-corner touch hint
         font = cv2.FONT_HERSHEY_SIMPLEX
-        _draw_rounded_rect(self.canvas, 290, h - 48, 510, h - 10, (18, 20, 24), radius=12, thickness=-1)
+        _draw_rounded_rect(self.canvas, 290, h - 48, 510, h - 10, (14, 17, 22), radius=12, thickness=-1)
         _draw_rounded_rect(self.canvas, 290, h - 48, 510, h - 10, pill_color, radius=12, thickness=2)
         _draw_centered_text(self.canvas, pill_text, 290, h - 48, 510, h - 10, font, 0.68, pill_color, 2)
 
-        cv2.putText(self.canvas, "DOKUN: KOKPIT", (w - 178, h - 22), font, 0.52, (235, 225, 225), 1, cv2.LINE_AA)
+        cv2.putText(self.canvas, "DOKUN: KOKPIT", (w - 178, h - 22), font, 0.52, (170, 178, 190), 1, cv2.LINE_AA)
 
         return self.canvas
 
