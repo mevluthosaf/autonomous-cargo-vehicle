@@ -34,10 +34,16 @@ JS_EVENT_AXIS = 0x02
 JS_EVENT_INIT = 0x80
 JS_EVENT_SIZE = 8  # struct js_event { __u32 time; __s16 value; __u8 type; __u8 number; }
 
-# Manual speed tier caps (strictly <= HARD_MAX_PWM = 175)
+# Manual speed tier caps & proportional ratios (strictly <= HARD_MAX_PWM = 175)
 SPEED_TIER_SLOW = 95
 SPEED_TIER_NORMAL = 140
 SPEED_TIER_FAST = HARD_MAX_PWM
+
+MIN_ADJUSTABLE_MAX_PWM = 75
+DPAD_PWM_STEP = 10
+SLOW_TIER_RATIO = SPEED_TIER_SLOW / float(HARD_MAX_PWM)      # ~0.543
+NORMAL_TIER_RATIO = SPEED_TIER_NORMAL / float(HARD_MAX_PWM)  # 0.800
+FAST_TIER_RATIO = 1.0                                        # 1.000
 
 
 class ControlMode:
@@ -56,6 +62,7 @@ class GamepadProfile:
     axis_steer_primary: int
     axis_steer_secondary: Optional[int]
     axis_dpad_x: Optional[int]
+    axis_dpad_y: Optional[int]
     btn_stop_auto: int
     btn_estop: int
     btn_clear_estop: int
@@ -80,6 +87,7 @@ GAMEPAD_PROFILES: Dict[str, GamepadProfile] = {
         axis_steer_primary=0,  # Sol Analog X -> Direksiyon
         axis_steer_secondary=3,# Sag Analog X -> Yedek Direksiyon
         axis_dpad_x=6,         # D-Pad Sol/Sag -> Yedek Direksiyon
+        axis_dpad_y=7,         # D-Pad Yukari/Asagi -> Max hiz +/-10 PWM
         btn_stop_auto=0,       # A -> Otonomu durdur (Manuel)
         btn_estop=1,           # B -> ACIL DURDURMA (Kilitli E-Stop)
         btn_clear_estop=2,     # X -> E-Stop kilidini ac (Manuel)
@@ -102,6 +110,7 @@ GAMEPAD_PROFILES: Dict[str, GamepadProfile] = {
         axis_steer_primary=0,  # Sol Analog X -> Direksiyon
         axis_steer_secondary=3,# Sag Analog X -> Yedek Direksiyon
         axis_dpad_x=6,         # D-Pad Sol/Sag -> Yedek Direksiyon
+        axis_dpad_y=7,         # D-Pad Yukari/Asagi -> Max hiz +/-10 PWM
         btn_stop_auto=0,       # Cross -> Otonomu durdur
         btn_estop=1,           # Circle -> ACIL DURDURMA
         btn_clear_estop=3,     # Square -> E-Stop kilidini ac
@@ -123,6 +132,7 @@ GAMEPAD_PROFILES: Dict[str, GamepadProfile] = {
         axis_steer_primary=0,  # Sol Analog X -> Direksiyon
         axis_steer_secondary=2,# Sag Analog X -> Yedek Direksiyon
         axis_dpad_x=4,         # D-Pad Sol/Sag -> Yedek Direksiyon
+        axis_dpad_y=5,         # D-Pad Yukari/Asagi -> Max hiz +/-10 PWM
         btn_stop_auto=1,
         btn_estop=2,
         btn_clear_estop=0,
@@ -151,6 +161,7 @@ class GamepadSnapshot:
     device_path: str
     ui_toggle_count: int = 0
     sensor_sync_count: int = 0
+    current_max_pwm: int = HARD_MAX_PWM
 
 
 def _shape_axis(value: float, deadzone: float = 0.15) -> float:
@@ -238,6 +249,7 @@ class GamepadController:
         self._trigger_armed: set = set()
         self._ui_toggle_count: int = 0
         self._sensor_sync_count: int = 0
+        self._last_dpad_y_dir: int = 0  # -1=up, 0=neutral, +1=down (edge trigger)
 
     def start(self) -> None:
         with self._lock:
@@ -291,11 +303,15 @@ class GamepadController:
 
     def _speed_tier_locked(self) -> Tuple[str, int]:
         p = self.profile
+        cur_max = self.max_pwm
         if self._buttons.get(p.btn_slow, False):
-            return ("YAVAS", min(SPEED_TIER_SLOW, self.max_pwm))
+            cap = max(DEFAULT_MIN_SPEED, int(round(cur_max * SLOW_TIER_RATIO)))
+            return ("YAVAS", min(cap, cur_max))
         if self._buttons.get(p.btn_fast, False):
-            return ("HIZLI", min(SPEED_TIER_FAST, self.max_pwm))
-        return ("NORMAL", min(SPEED_TIER_NORMAL, self.max_pwm))
+            cap = max(DEFAULT_MIN_SPEED, int(round(cur_max * FAST_TIER_RATIO)))
+            return ("HIZLI", min(cap, cur_max))
+        cap = max(DEFAULT_MIN_SPEED, int(round(cur_max * NORMAL_TIER_RATIO)))
+        return ("NORMAL", min(cap, cur_max))
 
     def get_snapshot(self) -> GamepadSnapshot:
         with self._lock:
@@ -325,6 +341,7 @@ class GamepadController:
                 device_path=self.device_path,
                 ui_toggle_count=self._ui_toggle_count,
                 sensor_sync_count=self._sensor_sync_count,
+                current_max_pwm=self.max_pwm,
             )
 
     def handle_axis_event(self, axis_idx: int, norm_value: float, is_init: bool = False) -> None:
@@ -337,6 +354,18 @@ class GamepadController:
                 # only arm on init if resting (-1.0), otherwise wait for a real event.
                 if (not is_init) or val <= -0.8:
                     self._trigger_armed.add(axis_idx)
+
+            # D-Pad Yukari (-1) / Asagi (+1): Max hizi +/-10 PWM ayarlar (yavas/normal/hizli orantili degisir)
+            if p.axis_dpad_y is not None and axis_idx == p.axis_dpad_y:
+                cur_dir = -1 if val < -0.5 else (1 if val > 0.5 else 0)
+                if not is_init and cur_dir != 0 and self._last_dpad_y_dir == 0:
+                    delta = DPAD_PWM_STEP if cur_dir == -1 else -DPAD_PWM_STEP
+                    new_max = max(MIN_ADJUSTABLE_MAX_PWM, min(HARD_MAX_PWM, self.max_pwm + delta))
+                    if new_max != self.max_pwm:
+                        self.max_pwm = new_max
+                        self._last_event_text = f"MAX HIZ: {self.max_pwm} PWM"
+                self._last_dpad_y_dir = cur_dir
+
             if not is_init and self.debug_events:
                 if axis_idx in (p.axis_rt, p.axis_lt):
                     self._last_event_text = f"TETIK AXIS {axis_idx} = {(val + 1.0) / 2.0:.2f}"

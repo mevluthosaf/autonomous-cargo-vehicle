@@ -648,6 +648,49 @@ class TestGamepadController(unittest.TestCase):
         self.assertEqual(self.pad.get_snapshot().sensor_sync_count, 2)
         self.assertEqual(self.pad.get_snapshot().mode, ControlMode.ESTOP)
 
+    def test_dpad_adjusts_max_pwm_and_scales_slow_normal_fast_proportionally(self):
+        # Start at default HARD_MAX_PWM = 175
+        self.assertEqual(self.pad.get_snapshot().current_max_pwm, HARD_MAX_PWM)
+
+        # D-Pad UP at ceiling must stay <= HARD_MAX_PWM (never full power!)
+        self.pad.handle_axis_event(7, -1.0)
+        self.pad.handle_axis_event(7, 0.0)
+        self.assertEqual(self.pad.get_snapshot().current_max_pwm, HARD_MAX_PWM)
+
+        # Press D-Pad DOWN 5 times -> 175 - 50 = 125
+        for _ in range(5):
+            self.pad.handle_axis_event(7, 1.0)
+            self.pad.handle_axis_event(7, 0.0)
+        self.assertEqual(self.pad.get_snapshot().current_max_pwm, 125)
+
+        # Verify RT full throttle scales proportionally in SLOW (LB), NORMAL, and FAST (RB)
+        self.pad.handle_axis_event(5, 1.0)  # RT full
+        self.pad.handle_axis_event(0, 0.0)
+
+        # NORMAL = round(125 * 140/175) = 100
+        self.assertEqual(self.pad.get_snapshot().manual_left_pwm, 100)
+
+        # SLOW (LB) = round(125 * 95/175) = 68
+        self.pad.handle_button_event(4, True)
+        slow_pwm = self.pad.get_snapshot().manual_left_pwm
+        self.assertEqual(slow_pwm, 68)
+        self.pad.handle_button_event(4, False)
+
+        # FAST (RB) = 125
+        self.pad.handle_button_event(5, True)
+        fast_pwm = self.pad.get_snapshot().manual_left_pwm
+        self.assertEqual(fast_pwm, 125)
+        self.pad.handle_button_event(5, False)
+
+        # Check ratio consistency: slow/fast matches baseline 95/175
+        self.assertAlmostEqual(slow_pwm / float(fast_pwm), 95.0 / 175.0, places=2)
+
+        # Press D-Pad UP 2 times -> 125 + 20 = 145
+        for _ in range(2):
+            self.pad.handle_axis_event(7, -1.0)
+            self.pad.handle_axis_event(7, 0.0)
+        self.assertEqual(self.pad.get_snapshot().current_max_pwm, 145)
+
 
 class TestDualDisplayUI(unittest.TestCase):
     def _sample_telemetry(self):

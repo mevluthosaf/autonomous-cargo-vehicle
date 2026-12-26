@@ -147,6 +147,7 @@ class Dashboard5Inch:
         mission_summary: str = "Gorev Yok",
         control_mode: str = "MANUAL",
         gamepad_connected: bool = False,
+        max_pwm: int = HARD_MAX_PWM,
     ) -> np.ndarray:
         self.canvas[:] = self.C_BG
         font = cv2.FONT_HERSHEY_SIMPLEX
@@ -270,20 +271,21 @@ class Dashboard5Inch:
         cx1, cx2 = 480, 792
 
         # --- CARD A: MOTOR PWM (y: 64..186) ---
+        eff_max_pwm = max(1, min(int(max_pwm), HARD_MAX_PWM))
         _draw_rounded_rect(self.canvas, cx1, 64, cx2, 186, self.C_CARD, radius=10, thickness=-1)
         _draw_rounded_rect(self.canvas, cx1, 64, cx2, 186, self.C_CARD_BORDER, radius=10, thickness=1)
         cv2.putText(self.canvas, "MOTOR PWM", (cx1 + 14, 92), font, 0.62, self.C_CYAN, 2, cv2.LINE_AA)
-        cv2.putText(self.canvas, f"MAX {HARD_MAX_PWM}", (cx2 - 102, 92), font, 0.56, self.C_MUTED, 2, cv2.LINE_AA)
+        cv2.putText(self.canvas, f"MAX {eff_max_pwm}", (cx2 - 102, 92), font, 0.56, self.C_MUTED, 2, cv2.LINE_AA)
 
         # Left motor bar (ice-cyan forward, amber reverse)
         l_col = self.C_AMBER if left_pwm < 0 else (self.C_CYAN if left_pwm > 0 else self.C_MUTED)
         cv2.putText(self.canvas, f"SOL {left_pwm:+4d}", (cx1 + 14, 130), font, 0.64, self.C_WHITE, 2, cv2.LINE_AA)
-        self._draw_bar(cx1 + 142, 111, 156, 22, abs(left_pwm) / float(HARD_MAX_PWM), l_col)
+        self._draw_bar(cx1 + 142, 111, 156, 22, abs(left_pwm) / float(eff_max_pwm), l_col)
 
         # Right motor bar (ice-cyan forward, amber reverse)
         r_col = self.C_AMBER if right_pwm < 0 else (self.C_CYAN if right_pwm > 0 else self.C_MUTED)
         cv2.putText(self.canvas, f"SAG {right_pwm:+4d}", (cx1 + 14, 169), font, 0.64, self.C_WHITE, 2, cv2.LINE_AA)
-        self._draw_bar(cx1 + 142, 150, 156, 22, abs(right_pwm) / float(HARD_MAX_PWM), r_col)
+        self._draw_bar(cx1 + 142, 150, 156, 22, abs(right_pwm) / float(eff_max_pwm), r_col)
 
         # --- CARD B: YAPAY ZEKA (y: 194..304) ---
         _draw_rounded_rect(self.canvas, cx1, 194, cx2, 304, self.C_CARD, radius=10, thickness=-1)
@@ -938,6 +940,7 @@ class DualDisplayManager:
         gamepad_connected: bool = False,
         steering: float = 0.0,
         throttle: float = 0.0,
+        max_pwm: int = HARD_MAX_PWM,
     ) -> np.ndarray:
         if self.mode == DisplayMode.EYES:
             return self.eyes.render(
@@ -974,4 +977,5 @@ class DualDisplayManager:
             mission_summary=mission_summary,
             control_mode=control_mode,
             gamepad_connected=gamepad_connected,
+            max_pwm=max_pwm,
         )

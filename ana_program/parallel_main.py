@@ -982,6 +982,7 @@ def main():
     last_mission_status = ""
     prev_control_mode = ""
     last_sensor_sync_count = 0
+    last_max_pwm = motor_cfg.max_pwm
     sensor_sync_banner_text = ""
     sensor_sync_banner_until = 0.0
 
@@ -1039,6 +1040,18 @@ def main():
                 control_mode = pad_snap.mode
                 gamepad_connected = pad_snap.connected
                 display_manager.sync_gamepad_toggle(pad_snap.ui_toggle_count)
+                # D-Pad Yukarı/Aşağı ile canlı MAX PWM ayarı (manuel + otonom + yavaş/hızlı orantılı)
+                if pad_snap.current_max_pwm != last_max_pwm:
+                    last_max_pwm = pad_snap.current_max_pwm
+                    motor_cfg.max_pwm = min(last_max_pwm, HARD_MAX_PWM)
+                    scaled_base = max(DEFAULT_MIN_SPEED, int(round(motor_cfg.max_pwm * (DEFAULT_BASE_SPEED / float(HARD_MAX_PWM)))))
+                    pid.max_speed = motor_cfg.max_pwm
+                    pid.base_speed = min(scaled_base, motor_cfg.max_pwm)
+                    arbiter.max_speed = motor_cfg.max_pwm
+                    arbiter.base_speed = min(scaled_base, motor_cfg.max_pwm)
+                    sensor_sync_banner_text = f"MAX HIZ: {motor_cfg.max_pwm} PWM"
+                    sensor_sync_banner_until = now + 2.0
+                    print(f"[HIZ] D-Pad ile MAX PWM güncellendi: {motor_cfg.max_pwm}/{HARD_MAX_PWM} (otonom baz: {pid.base_speed})")
             else:
                 control_mode = ControlMode.ESTOP if admin_estop else ControlMode.AUTONOMOUS
                 gamepad_connected = False
@@ -1264,6 +1277,7 @@ def main():
                     gamepad_connected=gamepad_connected,
                     steering=(pad_snap.steering if pad_snap is not None else 0.0),
                     throttle=(pad_snap.throttle if pad_snap is not None else 0.0),
+                    max_pwm=motor_cfg.max_pwm,
                 )
 
                 cv2.imshow(window_name, dash_img)
