@@ -1136,12 +1136,21 @@ def main():
                 send_hard_brake = decision.send_hard_brake
 
             # 4. Tek Merkezden Güvenlik Limiti + Yön Kalibrasyonu Uygula ve Arduino'ya Gönder
+            # Manuel (Gamepad) modda 'M' öneki gönderilir -> Arduino HC-SR04 otomatik durdurmayı kapatır.
+            # Otonom modda 'A' öneki gönderilir -> Arduino HC-SR04 ön engel koruması aktif olur.
             if send_hard_brake:
                 final_left, final_right = 0, 0
                 cmd_packet = "B<0,0>\n"
             else:
+                is_manual_mode = (control_mode == ControlMode.MANUAL)
                 final_left, final_right = apply_motor_safety(raw_left, raw_right, config=motor_cfg)
-                cmd_packet = f"<{final_left},{final_right}>\n"
+                cmd_packet = format_motor_packet(
+                    raw_left,
+                    raw_right,
+                    hard_brake=False,
+                    config=motor_cfg,
+                    manual_mode=is_manual_mode,
+                )
 
             decision.left_pwm = final_left
             decision.right_pwm = final_right

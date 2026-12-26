@@ -68,10 +68,10 @@ def pulse_motors(
     clamped_r = max(-TEST_MAX_PWM, min(TEST_MAX_PWM, int(right_pwm)))
 
     if use_raw:
-        packet = f"<{clamped_l},{clamped_r}>\n"
+        packet = f"M<{clamped_l},{clamped_r}>\n"
     else:
         cfg = config if config is not None else MotorConfig()
-        packet = format_motor_packet(clamped_l, clamped_r, hard_brake=False, config=cfg)
+        packet = format_motor_packet(clamped_l, clamped_r, hard_brake=False, config=cfg, manual_mode=True)
 
     end_time = time.monotonic() + max(0.3, min(3.0, duration_s))
     try:

@@ -1,7 +1,8 @@
 
 // =================================================================
-// Otonom Kargo Araci - L298N 12V Guvenli PWM ve PID Motor Kontrol
-// Pinler: ENA=10, IN1=9, IN2=8 (Kanal A) | IN3=7, IN4=6, ENB=5 (Kanal B)
+// Otonom Kargo Araci - L298N 12V Guvenli PWM + HC-SR04 Engel Koruma
+// Motorlar: ENA=10, IN1=9, IN2=8 (Kanal A) | IN3=7, IN4=6, ENB=5 (Kanal B)
+// Mesafe Sensoru (HC-SR04): TRIG=12, ECHO=11, VCC=5V, GND=GND
 // =================================================================
 
 #if defined(ARDUINO) && ARDUINO >= 100
@@ -36,6 +37,8 @@ int analogRead(uint8_t pin);
 void analogWrite(uint8_t pin, int val);
 unsigned long millis(void);
 void delay(unsigned long ms);
+void delayMicroseconds(unsigned int us);
+unsigned long pulseIn(uint8_t pin, uint8_t state, unsigned long timeout = 1000000UL);
 
 class HardwareSerial {
 public:
@@ -57,15 +60,34 @@ void parseAndApplyMotors(char *data);
 void setMotors(int leftPwm, int rightPwm);
 void updateMotorRamp();
 int stepTowards(int current, int target);
+void updateUltrasonic();
+int readDistanceCm();
 void printStatus();
 
-// --- PIN TANIMLAMALARI (6-PIN L298N BAGLANTISI) ---
-const int ENA = 10; // Kanal A (Sol Motor) Hiz Kontrolu (Donanimsal PWM)
-const int IN1 = 9;  // Kanal A (Sol Motor) Yon 1
-const int IN2 = 8;  // Kanal A (Sol Motor) Yon 2
-const int IN3 = 7;  // Kanal B (Sag Motor) Yon 1
-const int IN4 = 6;  // Kanal B (Sag Motor) Yon 2
-const int ENB = 5;  // Kanal B (Sag Motor) Hiz Kontrolu (Donanimsal PWM)
+// --- PIN TANIMLAMALARI (6-PIN L298N + HC-SR04) ---
+const int ENA = 10;     // Kanal A (Sol Motor) Hiz Kontrolu (Donanimsal PWM)
+const int IN1 = 9;      // Kanal A (Sol Motor) Yon 1
+const int IN2 = 8;      // Kanal A (Sol Motor) Yon 2
+const int IN3 = 7;      // Kanal B (Sag Motor) Yon 1
+const int IN4 = 6;      // Kanal B (Sag Motor) Yon 2
+const int ENB = 5;      // Kanal B (Sag Motor) Hiz Kontrolu (Donanimsal PWM)
+
+const int TRIG_PIN = 12; // HC-SR04 Trigger Pini
+const int ECHO_PIN = 11; // HC-SR04 Echo Pini
+
+// --- HC-SR04 ENGEL KORUMA AYARLARI ---
+const unsigned long SENSOR_INTERVAL_MS = 100; // 10 Hz olcum
+const unsigned long ECHO_TIMEOUT_US = 12000;  // ~200 cm max menzil (bloklamayi onler)
+const int OBSTACLE_STOP_CM = 30;              // <= 30 cm: ileri hareketi durdur
+const int OBSTACLE_CLEAR_CM = 40;             // >= 40 cm: engel kalkti (histerezis)
+const byte OBSTACLE_CONFIRM_COUNT = 2;        // Gurultu filtresi (2 ardisik okuma)
+
+unsigned long lastSensorTime = 0;
+int lastDistanceCm = 999;
+bool obstacleBlocked = false;
+byte obstacleHitCount = 0;
+byte obstacleClearCount = 0;
+bool manualMode = false; // 'M' = Manuel (sensor durdurmaz), 'A' = Otonom (sensor aktif)
 
 // --- 12V MOTOR GUVENLIK SINIRLARI ---
 // Donanimsal/yazilimsal mutlak ust sinir (~%68.6 duty cycle).
@@ -100,19 +122,28 @@ void setup() {
   pinMode(IN4, OUTPUT);
   pinMode(ENB, OUTPUT);
 
+  // HC-SR04 mesafe sensoru pinleri
+  pinMode(TRIG_PIN, OUTPUT);
+  pinMode(ECHO_PIN, INPUT);
+  digitalWrite(TRIG_PIN, LOW);
+
   // Baslangicta motorlari tamamen durdur
   dur();
 
   // Seri iletisimi baslat (Python ile 9600 baud)
   Serial.begin(9600);
-  Serial.println("Otonom Kargo Araci 12V Guvenli PID Modu Hazir (MAX_PWM=175).");
+  Serial.println("Otonom Kargo Araci 12V Guvenli PID + HC-SR04 Hazir (MAX_PWM=175).");
   lastCommandTime = millis();
   lastRampTime = millis();
+  lastSensorTime = millis();
 }
 
 void loop() {
   // Python'dan gelen seri paketleri dinle ve isle
   processSerial();
+
+  // HC-SR04 mesafe olcumu ve on engel korumasi (10 Hz)
+  updateUltrasonic();
 
   // Yumusak PWM rampa guncellemesi (L298N ve 12V motor korumasi)
   updateMotorRamp();
@@ -153,6 +184,14 @@ void processSerial() {
       dur();
       lastCommandTime = millis();
     }
+    // Manuel Mod ('M'): Gamepad surusunde mesafe sensoru motorlari durdurmaz
+    else if (c == 'M') {
+      manualMode = true;
+    }
+    // Otonom Mod ('A'): Mesafe sensoru on engel korumasi aktif
+    else if (c == 'A') {
+      manualMode = false;
+    }
     // Tani / Durum Sorgusu ('?')
     else if (c == '?') {
       printStatus();
@@ -163,10 +202,64 @@ void processSerial() {
 void printStatus() {
   Serial.print("STATUS:MAX_PWM=");
   Serial.print(MAX_SAFE_PWM);
+  Serial.print(",MODE=");
+  Serial.print(manualMode ? "M" : "A");
   Serial.print(",L=");
   Serial.print(currentLeftPwm);
   Serial.print(",R=");
-  Serial.println(currentRightPwm);
+  Serial.print(currentRightPwm);
+  Serial.print(",DIST=");
+  Serial.print(lastDistanceCm);
+  Serial.print(",OBS=");
+  Serial.println(obstacleBlocked ? 1 : 0);
+}
+
+// --- HC-SR04 MESAFE OLCUMU VE ON ENGEL KORUMASI ---
+int readDistanceCm() {
+  digitalWrite(TRIG_PIN, LOW);
+  delayMicroseconds(2);
+  digitalWrite(TRIG_PIN, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(TRIG_PIN, LOW);
+
+  unsigned long duration = pulseIn(ECHO_PIN, HIGH, ECHO_TIMEOUT_US);
+  if (duration == 0) {
+    return 999; // Menzil disinda (engel yok)
+  }
+  return (int)(duration / 58UL);
+}
+
+void updateUltrasonic() {
+  unsigned long now = millis();
+  if (now - lastSensorTime < SENSOR_INTERVAL_MS) {
+    return;
+  }
+  lastSensorTime = now;
+
+  int dist = readDistanceCm();
+  lastDistanceCm = dist;
+
+  if (dist > 0 && dist <= OBSTACLE_STOP_CM) {
+    obstacleClearCount = 0;
+    if (obstacleHitCount < OBSTACLE_CONFIRM_COUNT) {
+      obstacleHitCount++;
+    }
+    if (obstacleHitCount >= OBSTACLE_CONFIRM_COUNT) {
+      obstacleBlocked = true;
+      // Yalnizca OTONOM modda on engel varken ileri hareketi durdur (manuel/gamepad'de durdurma)
+      if (!manualMode && ((targetLeftPwm + targetRightPwm) > 0 || (currentLeftPwm + currentRightPwm) > 0)) {
+        dur();
+      }
+    }
+  } else if (dist >= OBSTACLE_CLEAR_CM) {
+    obstacleHitCount = 0;
+    if (obstacleClearCount < OBSTACLE_CONFIRM_COUNT) {
+      obstacleClearCount++;
+    }
+    if (obstacleClearCount >= OBSTACLE_CONFIRM_COUNT) {
+      obstacleBlocked = false;
+    }
+  }
 }
 
 // Paket metnini (sol_pwm, sag_pwm) tamsayilara donustur
@@ -180,6 +273,12 @@ void parseAndApplyMotors(char *data) {
 
     // <0,0> komutu rampa beklemeden aninda durdurur
     if (leftPwm == 0 && rightPwm == 0) {
+      dur();
+      return;
+    }
+
+    // Yalnizca OTONOM modda on engel aktifse ileri hareketi engelle
+    if (!manualMode && obstacleBlocked && (leftPwm + rightPwm) > 0) {
       dur();
       return;
     }

@@ -118,12 +118,18 @@ def format_motor_packet(
     right_pwm: int,
     hard_brake: bool = False,
     config: Optional[MotorConfig] = None,
+    manual_mode: Optional[bool] = None,
 ) -> str:
-    """Format a safe Arduino serial command packet ('B<0,0>\\n' or '<L,R>\\n')."""
+    """
+    Format a safe Arduino serial command packet.
+    When `manual_mode` is True, prefixes 'M' (Arduino disables HC-SR04 auto-stop).
+    When `manual_mode` is False, prefixes 'A' (Arduino enables HC-SR04 auto-stop).
+    """
     if hard_brake:
         return "B<0,0>\n"
     safe_l, safe_r = apply_motor_safety(left_pwm, right_pwm, config=config)
-    return f"<{safe_l},{safe_r}>\n"
+    prefix = "" if manual_mode is None else ("M" if manual_mode else "A")
+    return f"{prefix}<{safe_l},{safe_r}>\n"
 
 
 def detect_arduino_port(preferred: str = "/dev/ttyUSB0") -> str:

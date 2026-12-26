@@ -49,11 +49,13 @@ class ControlMode:
 @dataclass(frozen=True)
 class GamepadProfile:
     name: str
-    axis_throttle: int
+    axis_rt: Optional[int]
+    axis_lt: Optional[int]
+    btn_rt: Optional[int]
+    btn_lt: Optional[int]
     axis_steer_primary: int
     axis_steer_secondary: Optional[int]
     axis_dpad_x: Optional[int]
-    axis_dpad_y: Optional[int]
     btn_stop_auto: int
     btn_estop: int
     btn_clear_estop: int
@@ -65,45 +67,53 @@ class GamepadProfile:
 
 GAMEPAD_PROFILES: Dict[str, GamepadProfile] = {
     # Xbox / Logitech F310 & F710 (XInput mode) on Linux js0
+    # RT (Axis 5) = Ileri Gaz, LT (Axis 2) = Geri Gaz, Sol Analog X (Axis 0) = Direksiyon
     "standard": GamepadProfile(
         name="standard",
-        axis_throttle=1,
-        axis_steer_primary=0,
-        axis_steer_secondary=3,
-        axis_dpad_x=6,
-        axis_dpad_y=7,
-        btn_stop_auto=0,       # A
-        btn_estop=1,           # B (Emergency Stop)
-        btn_clear_estop=2,     # X (Safe E-Stop Reset)
-        btn_toggle_auto=3,     # Y (Toggle Autonomous)
-        btn_toggle_auto_alt=7, # Start (Toggle Autonomous)
-        btn_slow=4,            # LB
-        btn_fast=5,            # RB
+        axis_rt=5,             # RT (R2) -> Ileri
+        axis_lt=2,             # LT (L2) -> Geri
+        btn_rt=None,
+        btn_lt=None,
+        axis_steer_primary=0,  # Sol Analog X -> Direksiyon
+        axis_steer_secondary=3,# Sag Analog X -> Yedek Direksiyon
+        axis_dpad_x=6,         # D-Pad Sol/Sag -> Yedek Direksiyon
+        btn_stop_auto=0,       # A -> Otonomu durdur (Manuel)
+        btn_estop=1,           # B -> ACIL DURDURMA (Kilitli E-Stop)
+        btn_clear_estop=2,     # X -> E-Stop kilidini ac (Manuel)
+        btn_toggle_auto=3,     # Y -> Otonom Baslat / Durdur
+        btn_toggle_auto_alt=7, # Start -> Otonom Baslat / Durdur
+        btn_slow=4,            # LB -> Hassas / Yavas mod (<= 95 PWM)
+        btn_fast=5,            # RB -> Hizli manuel mod (<= 175 PWM)
     ),
     # PS4 / PS5 DualShock / DualSense on Linux js0
+    # R2 (Axis 5) = Ileri, L2 (Axis 2) = Geri, Sol Analog X (Axis 0) = Direksiyon
     "playstation": GamepadProfile(
         name="playstation",
-        axis_throttle=1,
-        axis_steer_primary=0,
-        axis_steer_secondary=3,
-        axis_dpad_x=6,
-        axis_dpad_y=7,
-        btn_stop_auto=0,       # Cross
-        btn_estop=1,           # Circle (Emergency Stop)
-        btn_clear_estop=3,     # Square (Safe E-Stop Reset)
-        btn_toggle_auto=2,     # Triangle (Toggle Autonomous)
-        btn_toggle_auto_alt=9, # Options (Toggle Autonomous)
-        btn_slow=4,            # L1
-        btn_fast=5,            # R1
+        axis_rt=5,             # R2 -> Ileri
+        axis_lt=2,             # L2 -> Geri
+        btn_rt=None,
+        btn_lt=None,
+        axis_steer_primary=0,  # Sol Analog X -> Direksiyon
+        axis_steer_secondary=3,# Sag Analog X -> Yedek Direksiyon
+        axis_dpad_x=6,         # D-Pad Sol/Sag -> Yedek Direksiyon
+        btn_stop_auto=0,       # Cross -> Otonomu durdur
+        btn_estop=1,           # Circle -> ACIL DURDURMA
+        btn_clear_estop=3,     # Square -> E-Stop kilidini ac
+        btn_toggle_auto=2,     # Triangle -> Otonom Baslat / Durdur
+        btn_toggle_auto_alt=9, # Options -> Otonom Baslat / Durdur
+        btn_slow=4,            # L1 -> Hassas / Yavas mod
+        btn_fast=5,            # R1 -> Hizli manuel mod
     ),
-    # Generic USB / Logitech DInput mode
+    # Generic USB / Logitech DInput mode (R2/L2 dijital tus)
     "generic": GamepadProfile(
         name="generic",
-        axis_throttle=1,
-        axis_steer_primary=0,
-        axis_steer_secondary=2,
-        axis_dpad_x=4,
-        axis_dpad_y=5,
+        axis_rt=None,
+        axis_lt=None,
+        btn_rt=7,              # R2 tusu -> Ileri
+        btn_lt=6,              # L2 tusu -> Geri
+        axis_steer_primary=0,  # Sol Analog X -> Direksiyon
+        axis_steer_secondary=2,# Sag Analog X -> Yedek Direksiyon
+        axis_dpad_x=4,         # D-Pad Sol/Sag -> Yedek Direksiyon
         btn_stop_auto=1,
         btn_estop=2,
         btn_clear_estop=0,
@@ -211,6 +221,7 @@ class GamepadController:
 
         self._axes: Dict[int, float] = {}
         self._buttons: Dict[int, bool] = {}
+        self._trigger_armed: set = set()
 
     def start(self) -> None:
         with self._lock:
@@ -229,14 +240,26 @@ class GamepadController:
         if thread is not None and thread.is_alive():
             thread.join(timeout=1.5)
 
+    def _trigger_value_locked(self, axis_idx: Optional[int], btn_idx: Optional[int]) -> float:
+        """
+        Read an analog trigger (Linux js0: -1.0 resting -> +1.0 full press) or
+        digital button trigger. Guards against uninitialized 0.0 trigger reports
+        on startup so the vehicle NEVER moves before RT/LT is actually pressed.
+        """
+        val = 0.0
+        if axis_idx is not None and axis_idx in self._trigger_armed:
+            raw = self._axes.get(axis_idx, -1.0)
+            val = max(0.0, min(1.0, (raw + 1.0) / 2.0))
+        if btn_idx is not None and self._buttons.get(btn_idx, False):
+            val = 1.0
+        return val
+
     def _effective_axes_locked(self) -> Tuple[float, float]:
         p = self.profile
-        # Throttle: Linux joystick Y axis is -1 (up) .. +1 (down), so invert it
-        throttle = -self._axes.get(p.axis_throttle, 0.0)
-        if p.axis_dpad_y is not None and abs(throttle) <= self.deadzone:
-            dpad_y = self._axes.get(p.axis_dpad_y, 0.0)
-            if abs(dpad_y) > self.deadzone:
-                throttle = -dpad_y
+        # Throttle: RT = forward (+), LT = reverse (-)
+        rt_val = self._trigger_value_locked(p.axis_rt, p.btn_rt)
+        lt_val = self._trigger_value_locked(p.axis_lt, p.btn_lt)
+        throttle = rt_val - lt_val
 
         steer = self._axes.get(p.axis_steer_primary, 0.0)
         if p.axis_steer_secondary is not None and abs(steer) <= self.deadzone:
@@ -288,10 +311,19 @@ class GamepadController:
 
     def handle_axis_event(self, axis_idx: int, norm_value: float, is_init: bool = False) -> None:
         val = max(-1.0, min(1.0, float(norm_value)))
+        p = self.profile
         with self._lock:
             self._axes[axis_idx] = val
-            if not is_init and self.debug_events and abs(val) > self.deadzone:
-                self._last_event_text = f"AXIS {axis_idx} = {val:+.2f}"
+            if axis_idx in (p.axis_rt, p.axis_lt):
+                # Some Linux drivers emit 0.0 on JS_EVENT_INIT before first press;
+                # only arm on init if resting (-1.0), otherwise wait for a real event.
+                if (not is_init) or val <= -0.8:
+                    self._trigger_armed.add(axis_idx)
+            if not is_init and self.debug_events:
+                if axis_idx in (p.axis_rt, p.axis_lt):
+                    self._last_event_text = f"TETIK AXIS {axis_idx} = {(val + 1.0) / 2.0:.2f}"
+                elif abs(val) > self.deadzone:
+                    self._last_event_text = f"AXIS {axis_idx} = {val:+.2f}"
 
     def handle_button_event(self, btn_idx: int, pressed: bool, is_init: bool = False) -> None:
         p = self.profile
@@ -358,6 +390,7 @@ class GamepadController:
             self._connected = False
             self._axes.clear()
             self._buttons.clear()
+            self._trigger_armed.clear()
             if was_connected:
                 self._mode = ControlMode.ESTOP
                 self._estop_reason = "GAMEPAD BAGLANTISI KOPTU"

@@ -365,6 +365,14 @@ class TestMotorSafety(unittest.TestCase):
 
     def test_format_motor_packet_and_hard_brake(self):
         self.assertEqual(format_motor_packet(250, -250, hard_brake=False), f"<{HARD_MAX_PWM},-{HARD_MAX_PWM}>\n")
+        self.assertEqual(
+            format_motor_packet(100, 100, hard_brake=False, manual_mode=True),
+            "M<100,100>\n",
+        )
+        self.assertEqual(
+            format_motor_packet(100, 100, hard_brake=False, manual_mode=False),
+            "A<100,100>\n",
+        )
         self.assertEqual(format_motor_packet(250, -250, hard_brake=True), "B<0,0>\n")
 
     def test_config_save_load_roundtrip(self):
@@ -389,14 +397,24 @@ class TestGamepadController(unittest.TestCase):
     def test_starts_in_manual_and_deadzone_zero(self):
         snap = self.pad.get_snapshot()
         self.assertEqual(snap.mode, ControlMode.MANUAL)
-        self.pad.handle_axis_event(1, 0.08)
-        self.pad.handle_axis_event(0, -0.05)
+        # Uninitialized trigger init=0.0 MUST stay at 0 PWM (never half throttle!)
+        self.pad.handle_axis_event(5, 0.0, is_init=True)  # RT init quirk
+        self.pad.handle_axis_event(2, 0.0, is_init=True)  # LT init quirk
+        self.pad.handle_axis_event(0, -0.05)              # Steering inside deadzone
         snap = self.pad.get_snapshot()
         self.assertEqual((snap.manual_left_pwm, snap.manual_right_pwm), (0, 0))
 
     def test_manual_arcade_drive_and_speed_tiers(self):
-        # Forward stick (Linux Y=-1.0 means forward)
-        self.pad.handle_axis_event(1, -1.0)
+        # Resting triggers (-1.0 on Linux js0) -> 0 PWM
+        self.pad.handle_axis_event(5, -1.0, is_init=True)  # RT released
+        self.pad.handle_axis_event(2, -1.0, is_init=True)  # LT released
+        self.assertEqual(
+            (self.pad.get_snapshot().manual_left_pwm, self.pad.get_snapshot().manual_right_pwm),
+            (0, 0),
+        )
+
+        # RT full press (+1.0) -> forward
+        self.pad.handle_axis_event(5, 1.0)
         self.pad.handle_axis_event(0, 0.0)
         snap_norm = self.pad.get_snapshot()
         self.assertEqual(snap_norm.speed_tier, "NORMAL")
@@ -404,25 +422,27 @@ class TestGamepadController(unittest.TestCase):
         self.assertGreater(snap_norm.manual_left_pwm, 0)
         self.assertLessEqual(snap_norm.manual_left_pwm, SPEED_TIER_NORMAL)
 
-        # Reverse stick (Linux Y=+1.0 means reverse)
-        self.pad.handle_axis_event(1, 1.0)
+        # Release RT, press LT full (+1.0) -> reverse
+        self.pad.handle_axis_event(5, -1.0)
+        self.pad.handle_axis_event(2, 1.0)
         snap_rev = self.pad.get_snapshot()
         self.assertLess(snap_rev.manual_left_pwm, 0)
         self.assertEqual(snap_rev.manual_left_pwm, snap_rev.manual_right_pwm)
 
-        # Right turn (forward + X=+1.0 -> left > right)
-        self.pad.handle_axis_event(1, -0.8)
+        # Release LT, press RT + steer right (X=+1.0 -> left > right)
+        self.pad.handle_axis_event(2, -1.0)
+        self.pad.handle_axis_event(5, 0.6)
         self.pad.handle_axis_event(0, 1.0)
         snap_right = self.pad.get_snapshot()
         self.assertGreater(snap_right.manual_left_pwm, snap_right.manual_right_pwm)
 
-        # Left turn (forward + X=-1.0 -> right > left)
+        # Steer left (X=-1.0 -> right > left)
         self.pad.handle_axis_event(0, -1.0)
         snap_left = self.pad.get_snapshot()
         self.assertGreater(snap_left.manual_right_pwm, snap_left.manual_left_pwm)
 
-        # Slow tier (LB = button 4)
-        self.pad.handle_axis_event(1, -1.0)
+        # Slow tier (LB = button 4) with RT full
+        self.pad.handle_axis_event(5, 1.0)
         self.pad.handle_axis_event(0, 0.0)
         self.pad.handle_button_event(4, True)
         snap_slow = self.pad.get_snapshot()
@@ -472,14 +492,14 @@ class TestGamepadController(unittest.TestCase):
         self.pad.handle_button_event(3, False)
         self.assertEqual(self.pad.get_snapshot().mode, ControlMode.ESTOP)
 
-        # Safe clear: refuse while throttle is deflected
-        self.pad.handle_axis_event(1, -0.8)
+        # Safe clear: refuse while RT is held
+        self.pad.handle_axis_event(5, 0.8)
         self.pad.handle_button_event(2, True)  # X (clear estop)
         self.pad.handle_button_event(2, False)
         self.assertEqual(self.pad.get_snapshot().mode, ControlMode.ESTOP)
 
-        # Center stick and press X -> exits ESTOP into MANUAL (never straight to AUTONOMOUS)
-        self.pad.handle_axis_event(1, 0.0)
+        # Release RT (-1.0) and press X -> exits ESTOP into MANUAL (never straight to AUTONOMOUS)
+        self.pad.handle_axis_event(5, -1.0)
         self.pad.handle_button_event(2, True)
         self.pad.handle_button_event(2, False)
         self.assertEqual(self.pad.get_snapshot().mode, ControlMode.MANUAL)
