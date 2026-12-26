@@ -37,6 +37,7 @@ from motor_safety import (
     save_motor_config,
 )
 from gamepad_controller import ControlMode, GamepadController, SPEED_TIER_NORMAL, SPEED_TIER_SLOW
+from display_ui import DisplayMode, DualDisplayManager
 
 
 MAP_JSON = os.path.join(ANA_DIR, "data", "selcuk_bisiklet_yollari.json")
@@ -513,6 +514,113 @@ class TestGamepadController(unittest.TestCase):
         self.assertFalse(snap.connected)
         self.assertEqual(snap.mode, ControlMode.ESTOP)
         self.assertEqual((snap.manual_left_pwm, snap.manual_right_pwm), (0, 0))
+
+    def test_ui_toggle_button_works_in_all_modes_and_ignores_init(self):
+        # Init events must never toggle UI
+        self.pad.handle_button_event(6, True, is_init=True)
+        self.pad.handle_button_event(10, True, is_init=True)
+        self.assertEqual(self.pad.get_snapshot().ui_toggle_count, 0)
+        # Release held init buttons so subsequent real presses are rising edges
+        self.pad.handle_button_event(6, False)
+        self.pad.handle_button_event(10, False)
+
+        # MANUAL: Back/View (6)
+        self.pad.handle_button_event(6, True)
+        self.pad.handle_button_event(6, False)
+        self.assertEqual(self.pad.get_snapshot().ui_toggle_count, 1)
+
+        # AUTONOMOUS: R3 (10)
+        self.pad.handle_button_event(3, True)
+        self.pad.handle_button_event(3, False)
+        self.pad.handle_button_event(10, True)
+        self.pad.handle_button_event(10, False)
+        self.assertEqual(self.pad.get_snapshot().ui_toggle_count, 2)
+
+        # ESTOP: Back/View (6) still toggles UI while keeping ESTOP latched
+        self.pad.handle_button_event(1, True)
+        self.pad.handle_button_event(1, False)
+        self.assertEqual(self.pad.get_snapshot().mode, ControlMode.ESTOP)
+        self.pad.handle_button_event(6, True)
+        self.pad.handle_button_event(6, False)
+        self.assertEqual(self.pad.get_snapshot().ui_toggle_count, 3)
+        self.assertEqual(self.pad.get_snapshot().mode, ControlMode.ESTOP)
+
+
+class TestDualDisplayUI(unittest.TestCase):
+    def _sample_telemetry(self):
+        return {"cpu_temp": 52.3, "cpu_pct": 44.0, "ram_pct": 58.0}
+
+    def test_cockpit_and_eyes_render_valid_800x480_frames(self):
+        import numpy as np
+        mgr = DualDisplayManager(width=800, height=480, initial_mode=DisplayMode.COCKPIT, touch_debounce_s=0.05)
+
+        # COCKPIT without camera frame
+        img_no_cam = mgr.render(
+            frame=None, road_mask=None, detections=[], road_detected=False, error=0,
+            left_pwm=0, right_pwm=0, u_fps=0.0, y_fps=0.0,
+            action_status="MANUEL (NORMAL)", emergency_stop=False,
+            telemetry=self._sample_telemetry(), last_sign="Yok", last_time="",
+            arduino_connected=True, gamepad_connected=True, control_mode="MANUAL",
+        )
+        self.assertEqual(img_no_cam.shape, (480, 800, 3))
+        self.assertEqual(img_no_cam.dtype, np.uint8)
+
+        # COCKPIT with synthetic camera frame & detection
+        fake_cam = np.full((480, 640, 3), 80, dtype=np.uint8)
+        fake_mask = np.zeros((480, 640), dtype=np.uint8)
+        fake_mask[240:, 200:440] = 255
+        img_cam = mgr.render(
+            frame=fake_cam, road_mask=fake_mask,
+            detections=[{"box": (100, 60, 220, 180), "label": "stop", "conf": 0.92, "type": "DUR"}],
+            road_detected=True, error=18, left_pwm=125, right_pwm=110, u_fps=14.2, y_fps=18.5,
+            action_status="OTONOM: SERIT TAKIBI", emergency_stop=False,
+            telemetry=self._sample_telemetry(), last_sign="stop (%92)", last_time="12:00:00",
+            arduino_connected=True, gps_badge="GPS FIX +- 3.0m", heading_text="HDG 090.0d",
+            mqtt_connected=True, control_mode="AUTONOMOUS", gamepad_connected=True,
+        )
+        self.assertEqual(img_cam.shape, (480, 800, 3))
+        self.assertEqual(img_cam.dtype, np.uint8)
+
+        # EYES across all vehicle states
+        mgr.set_mode(DisplayMode.EYES)
+        states = [
+            ("MANUAL", "MANUEL (NORMAL)", False, 120, 120, 0.4, 0.8),
+            ("MANUAL", "MANUEL (NORMAL)", False, -100, -100, 0.0, -0.7),
+            ("AUTONOMOUS", "OTONOM: SERIT TAKIBI", False, 120, 110, 0.0, 0.0),
+            ("AUTONOMOUS", "OTONOM: ACIL FREN (ENGEL)", False, 0, 0, 0.0, 0.0),
+            ("ESTOP", "ACIL DUR (GAMEPAD)", True, 0, 0, 0.0, 0.0),
+        ]
+        for mode, status, estop, lp, rp, steer, thr in states:
+            eye_img = mgr.render(
+                frame=fake_cam, road_mask=fake_mask, detections=[], road_detected=True, error=25,
+                left_pwm=lp, right_pwm=rp, u_fps=14.0, y_fps=18.0, action_status=status,
+                emergency_stop=estop, telemetry=self._sample_telemetry(), last_sign="Yok",
+                last_time="", arduino_connected=True, control_mode=mode,
+                gamepad_connected=True, steering=steer, throttle=thr,
+            )
+            self.assertEqual(eye_img.shape, (480, 800, 3))
+            self.assertEqual(eye_img.dtype, np.uint8)
+
+    def test_touch_debounce_and_gamepad_toggle_sync(self):
+        import cv2
+        mgr = DualDisplayManager(initial_mode=DisplayMode.COCKPIT, touch_debounce_s=0.35)
+        self.assertEqual(mgr.mode, DisplayMode.COCKPIT)
+
+        # Touch tap toggles immediately
+        mgr.handle_mouse_event(cv2.EVENT_LBUTTONDOWN, 400, 240, 0, None)
+        self.assertEqual(mgr.mode, DisplayMode.EYES)
+
+        # Rapid bounce within debounce window is ignored
+        mgr.handle_mouse_event(cv2.EVENT_LBUTTONDOWN, 400, 240, 0, None)
+        self.assertEqual(mgr.mode, DisplayMode.EYES)
+
+        # Gamepad toggle count increment switches mode immediately
+        self.assertTrue(mgr.sync_gamepad_toggle(1))
+        self.assertEqual(mgr.mode, DisplayMode.COCKPIT)
+        self.assertFalse(mgr.sync_gamepad_toggle(1))
+        self.assertEqual(mgr.mode, DisplayMode.COCKPIT)
+        self.assertTrue(mgr.sync_gamepad_toggle(2))
+        self.assertEqual(mgr.mode, DisplayMode.EYES)
 
 
 class TestArbiterPowerCap(unittest.TestCase):

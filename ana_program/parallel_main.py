@@ -40,6 +40,7 @@ from motor_safety import (
     load_motor_config,
 )
 from gamepad_controller import ControlMode, GAMEPAD_PROFILES, GamepadController
+from display_ui import Dashboard5Inch, DisplayMode, DualDisplayManager
 
 # --- DONANIM VE SİSTEM TELEMETRİSİ (RASPBERRY PI OS) ---
 def get_rpi_telemetry():
@@ -166,65 +167,80 @@ class CameraThread(threading.Thread):
         self.width = width
         self.height = height
 
+    def _open_camera_source(self):
+        """
+        Try requested camera source first; on RPi 5 fallback to common USB webcam
+        indices (1, 2, 4) if index 0 fails to open or cannot deliver a real frame.
+        """
+        if isinstance(self.src, str) and os.path.exists(self.src):
+            cap = cv2.VideoCapture(self.src)
+            if cap.isOpened():
+                return cap, True, self.src
+            cap.release()
+            return None, True, self.src
+
+        try:
+            primary_id = int(self.src)
+        except ValueError:
+            primary_id = 0
+
+        candidates = [primary_id]
+        if primary_id == 0:
+            candidates.extend([1, 2, 4])
+
+        for cam_id in candidates:
+            cap = cv2.VideoCapture(cam_id, cv2.CAP_V4L2)
+            if not cap.isOpened():
+                cap.release()
+                cap = cv2.VideoCapture(cam_id)
+            if not cap.isOpened():
+                cap.release()
+                continue
+
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
+            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+
+            ok, _ = cap.read()
+            if ok:
+                return cap, False, cam_id
+            cap.release()
+
+        return None, False, primary_id
+
     def run(self):
         print("[*] Kamera okuma iş parçacığı başlatılıyor...")
         is_file = False
         cap = None
 
-        if isinstance(self.src, str) and os.path.exists(self.src):
-            # Dosya modu (Video veya Resim)
-            if self.src.lower().endswith(('.png', '.jpg', '.jpeg')):
-                static_img = cv2.imread(self.src)
-                print(f"[+] Statik görsel test modu aktif: {self.src}")
-                while self.shared_state.running:
-                    with self.shared_state.lock:
-                        self.shared_state.latest_frame = static_img.copy()
-                    time.sleep(0.04)
-                return
-            else:
-                cap = cv2.VideoCapture(self.src)
-                is_file = True
-                print(f"[+] Video dosyası akışı aktif: {self.src}")
-        else:
-            try:
-                cam_id = int(self.src)
-            except ValueError:
-                cam_id = 0
-            cap = cv2.VideoCapture(cam_id, cv2.CAP_V4L2)
-            if not cap.isOpened():
-                cap = cv2.VideoCapture(cam_id)
+        if isinstance(self.src, str) and os.path.exists(self.src) and self.src.lower().endswith(('.png', '.jpg', '.jpeg')):
+            static_img = cv2.imread(self.src)
+            print(f"[+] Statik görsel test modu aktif: {self.src}")
+            while self.shared_state.running:
+                with self.shared_state.lock:
+                    self.shared_state.latest_frame = static_img.copy()
+                time.sleep(0.04)
+            return
 
-            cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
-            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
-            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        cap, is_file, opened_src = self._open_camera_source()
+        if cap is not None and is_file:
+            print(f"[+] Video dosyası akışı aktif: {opened_src}")
 
         if cap is None or not cap.isOpened():
             print(f"[-] Kamera / Video açılamadı (src={self.src})! Manuel (Gamepad) sürüş devam ediyor, kamera bekleniyor...")
             # Kameranın bağlı olmaması manuel sürüşü kapatmasın; arka planda yeniden dene
             while self.shared_state.running:
                 time.sleep(2.0)
-                if isinstance(self.src, str) and os.path.exists(self.src):
-                    cap = cv2.VideoCapture(self.src)
-                    is_file = True
-                else:
-                    try:
-                        cam_id = int(self.src)
-                    except ValueError:
-                        cam_id = 0
-                    cap = cv2.VideoCapture(cam_id, cv2.CAP_V4L2)
-                    if not cap.isOpened():
-                        cap = cv2.VideoCapture(cam_id)
+                cap, is_file, opened_src = self._open_camera_source()
                 if cap is not None and cap.isOpened():
-                    if not is_file:
-                        cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
-                        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
-                        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
                     break
             if not self.shared_state.running or cap is None or not cap.isOpened():
                 print("[*] Kamera iş parçacığı sonlandı.")
                 return
 
-        print("[+] Kamera akışı aktif.")
+        if not is_file and str(opened_src) != str(self.src):
+            print(f"[+] Kamera otomatik yedek indekste bulundu: src={opened_src}")
+        print(f"[+] Kamera akışı aktif (src={opened_src}).")
         while self.shared_state.running:
             ret, frame = cap.read()
             if not ret:
@@ -500,220 +516,7 @@ class YoloDetectionThread(threading.Thread):
         print("[*] YOLO iş parçacığı sonlandı.")
 
 
-# --- 4. 5-INCH (800x480) RASPBERRY PI DİJİTAL KOKPİT ARAYÜZÜ ---
-class Dashboard5Inch:
-    """
-    Raspberry Pi 5'e bağlı 5 inç ekranlar (800x480) için optimize edilmiş,
-    düşük gecikmeli, modern koyu temalı kokpit ve telemetri arayüzü.
-    """
-    def __init__(self, width=800, height=480):
-        self.width = width
-        self.height = height
-        self.canvas = np.zeros((height, width, 3), dtype=np.uint8)
-
-        # Renk Paleti (BGR)
-        self.C_BG = (20, 18, 16)          # Koyu Karbon Arka Plan
-        self.C_PANEL = (35, 30, 26)       # Panel Kart Rengi
-        self.C_BORDER = (65, 55, 48)      # Kenarlık Rengi
-        self.C_TEXT_MUTED = (160, 150, 140)
-        self.C_WHITE = (245, 245, 245)
-        self.C_CYAN = (235, 180, 0)       # Vurgu / Başlık
-        self.C_GREEN = (60, 215, 60)      # Normal / Başarılı
-        self.C_ORANGE = (0, 165, 255)     # Uyarı / Yavaşlama
-        self.C_RED = (50, 50, 240)        # Acil Durum / Fren
-
-    def draw_progress_bar(self, x, y, w, h, pct, color):
-        cv2.rectangle(self.canvas, (x, y), (x + w, y + h), (45, 40, 35), -1)
-        fill_w = int(w * max(0.0, min(1.0, pct / 100.0)))
-        if fill_w > 0:
-            cv2.rectangle(self.canvas, (x, y), (x + fill_w, y + h), color, -1)
-        cv2.rectangle(self.canvas, (x, y), (x + w, y + h), (75, 65, 55), 1)
-
-    def render(self, frame, road_mask, detections, road_detected, error,
-               left_pwm, right_pwm, u_fps, y_fps, action_status,
-               emergency_stop, telemetry, last_sign, last_time, arduino_connected,
-               gps_badge="GPS: YOK", heading_text="--", mqtt_connected=False, mission_summary="Gorev Yok",
-               control_mode="MANUAL", gamepad_connected=False):
-
-        self.canvas[:] = self.C_BG
-
-        # ==================== 1. SOL BÖLGE: KAMERA & YAPAY ZEKA GÖRSELİ (500x390) ====================
-        cam_x, cam_y, cam_w, cam_h = 10, 10, 500, 390
-        cv2.rectangle(self.canvas, (cam_x - 1, cam_y - 1), (cam_x + cam_w + 1, cam_y + cam_h + 1), self.C_BORDER, 1)
-
-        if frame is not None:
-            vis_cam = cv2.resize(frame, (cam_w, cam_h))
-            orig_h, orig_w = frame.shape[:2]
-            scale_x = cam_w / float(orig_w)
-            scale_y = cam_h / float(orig_h)
-
-            # U-Net Yol Maskesi (Yeşil Yarı Saydam Katman)
-            if road_mask is not None:
-                mask_scaled = cv2.resize(road_mask, (cam_w, cam_h), interpolation=cv2.INTER_NEAREST)
-                green_overlay = np.zeros_like(vis_cam)
-                green_overlay[:, :] = [0, 230, 0]
-                masked_green = cv2.bitwise_and(green_overlay, green_overlay, mask=mask_scaled)
-                vis_cam = cv2.addWeighted(vis_cam, 1.0, masked_green, 0.35, 0)
-
-            # Güvenlik Koridoru (Tehlike Bölgesi Kutusu)
-            c_y1 = int(cam_h * 0.50)
-            c_x1 = int(cam_w * 0.20)
-            c_x2 = int(cam_w * 0.80)
-            cv2.rectangle(vis_cam, (c_x1, c_y1), (c_x2, cam_h - 4), (0, 140, 255), 1, lineType=cv2.LINE_AA)
-
-            # YOLO Tespit Kutuları
-            for det in detections:
-                bx1, by1, bx2, by2 = det['box']
-                sx1 = int(bx1 * scale_x)
-                sy1 = int(by1 * scale_y)
-                sx2 = int(bx2 * scale_x)
-                sy2 = int(by2 * scale_y)
-
-                if det['type'] in ["DUR", "ENGEL"]:
-                    b_color = self.C_RED
-                elif det['type'] == "YAVASLA":
-                    b_color = self.C_ORANGE
-                else:
-                    b_color = self.C_CYAN
-
-                cv2.rectangle(vis_cam, (sx1, sy1), (sx2, sy2), b_color, 2)
-                tag = f"{det['label']} %{int(det['conf']*100)}"
-                (tw, th), _ = cv2.getTextSize(tag, cv2.FONT_HERSHEY_SIMPLEX, 0.45, 1)
-                cv2.rectangle(vis_cam, (sx1, max(15, sy1 - th - 4)), (sx1 + tw + 6, max(15, sy1)), b_color, -1)
-                cv2.putText(vis_cam, tag, (sx1 + 3, max(13, sy1 - 3)), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (0, 0, 0), 1, cv2.LINE_AA)
-
-            # Centroid ve Hedef Çizgisi
-            if road_detected:
-                target_cx = int(cam_w // 2 + (error * scale_x))
-                target_cx = max(10, min(cam_w - 10, target_cx))
-                cv2.line(vis_cam, (cam_w // 2, cam_h - 10), (target_cx, cam_h // 2), (255, 60, 0), 2, cv2.LINE_AA)
-                cv2.circle(vis_cam, (target_cx, cam_h // 2), 6, self.C_RED, -1)
-                cv2.circle(vis_cam, (cam_w // 2, cam_h - 10), 4, self.C_CYAN, -1)
-
-            # Sürüş Durumu Rozeti (Sol Üst)
-            if emergency_stop or control_mode == "ESTOP" or "ACIL DUR" in action_status or "FREN" in action_status:
-                badge_color = self.C_RED
-            elif control_mode == "MANUAL":
-                badge_color = self.C_CYAN
-            elif "YAVAS" in action_status:
-                badge_color = self.C_ORANGE
-            else:
-                badge_color = self.C_GREEN
-
-            cv2.rectangle(vis_cam, (10, 10), (265, 36), badge_color, -1)
-            cv2.putText(vis_cam, f"[{control_mode[:4]}] {action_status[:22]}", (16, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (0, 0, 0), 1, cv2.LINE_AA)
-
-            self.canvas[cam_y:cam_y + cam_h, cam_x:cam_x + cam_w] = vis_cam
-        else:
-            cv2.putText(self.canvas, "KAMERA BEKLENIYOR...", (cam_x + 100, cam_y + 190),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, self.C_TEXT_MUTED, 1)
-
-        # ==================== 2. SAĞ BÖLGE: TELEMETRİ & SİSTEM KONTROLÜ (270x390) ====================
-        p_x, p_y, p_w, p_h = 520, 10, 270, 390
-        cv2.rectangle(self.canvas, (p_x, p_y), (p_x + p_w, p_y + p_h), self.C_PANEL, -1)
-        cv2.rectangle(self.canvas, (p_x, p_y), (p_x + p_w, p_y + p_h), self.C_BORDER, 1)
-
-        curr_y = p_y + 22
-
-        # --- A. SİSTEM SAĞLIĞI (RPi 5 OS) ---
-        cv2.putText(self.canvas, "SISTEM SAGLIGI (RPi 5)", (p_x + 12, curr_y), cv2.FONT_HERSHEY_SIMPLEX, 0.48, self.C_CYAN, 1, cv2.LINE_AA)
-        curr_y += 6
-        cv2.line(self.canvas, (p_x + 10, curr_y), (p_x + p_w - 10, curr_y), self.C_BORDER, 1)
-        curr_y += 18
-
-        # CPU Sıcaklığı
-        temp_val = telemetry["cpu_temp"]
-        t_color = self.C_GREEN if temp_val < 60.0 else (self.C_ORANGE if temp_val < 72.0 else self.C_RED)
-        cv2.putText(self.canvas, "Islemci Sicakligi:", (p_x + 14, curr_y), cv2.FONT_HERSHEY_SIMPLEX, 0.40, self.C_TEXT_MUTED, 1, cv2.LINE_AA)
-        cv2.putText(self.canvas, f"{temp_val:.1f} C", (p_x + 190, curr_y), cv2.FONT_HERSHEY_SIMPLEX, 0.45, t_color, 1, cv2.LINE_AA)
-        curr_y += 20
-
-        # CPU Yükü
-        cpu_val = telemetry["cpu_pct"]
-        cv2.putText(self.canvas, f"CPU Yuku: %{cpu_val:.0f}", (p_x + 14, curr_y), cv2.FONT_HERSHEY_SIMPLEX, 0.40, self.C_TEXT_MUTED, 1, cv2.LINE_AA)
-        self.draw_progress_bar(p_x + 120, curr_y - 10, 135, 11, cpu_val, self.C_CYAN)
-        curr_y += 20
-
-        # RAM Kullanımı
-        ram_pct = telemetry["ram_pct"]
-        cv2.putText(self.canvas, f"RAM (%{ram_pct:.0f}):", (p_x + 14, curr_y), cv2.FONT_HERSHEY_SIMPLEX, 0.40, self.C_TEXT_MUTED, 1, cv2.LINE_AA)
-        self.draw_progress_bar(p_x + 120, curr_y - 10, 135, 11, ram_pct, self.C_GREEN)
-        curr_y += 28
-
-        # --- B. YAPAY ZEKA MODELLERİ ---
-        cv2.putText(self.canvas, "YAPAY ZEKA PERFORMANSI", (p_x + 12, curr_y), cv2.FONT_HERSHEY_SIMPLEX, 0.48, self.C_CYAN, 1, cv2.LINE_AA)
-        curr_y += 6
-        cv2.line(self.canvas, (p_x + 10, curr_y), (p_x + p_w - 10, curr_y), self.C_BORDER, 1)
-        curr_y += 18
-
-        cv2.putText(self.canvas, "U-Net (Yol Seridi):", (p_x + 14, curr_y), cv2.FONT_HERSHEY_SIMPLEX, 0.40, self.C_TEXT_MUTED, 1, cv2.LINE_AA)
-        cv2.putText(self.canvas, f"{u_fps:4.1f} FPS", (p_x + 185, curr_y), cv2.FONT_HERSHEY_SIMPLEX, 0.45, self.C_GREEN, 1, cv2.LINE_AA)
-        curr_y += 18
-
-        cv2.putText(self.canvas, "YOLOv8 (Levhalar):", (p_x + 14, curr_y), cv2.FONT_HERSHEY_SIMPLEX, 0.40, self.C_TEXT_MUTED, 1, cv2.LINE_AA)
-        cv2.putText(self.canvas, f"{y_fps:4.1f} FPS", (p_x + 185, curr_y), cv2.FONT_HERSHEY_SIMPLEX, 0.45, self.C_CYAN, 1, cv2.LINE_AA)
-        curr_y += 28
-
-        # --- C. SÜRÜŞ & ARDUINO TELEMETRİSİ ---
-        cv2.putText(self.canvas, "MOTOR VE YON KONTROLU", (p_x + 12, curr_y), cv2.FONT_HERSHEY_SIMPLEX, 0.48, self.C_CYAN, 1, cv2.LINE_AA)
-        curr_y += 6
-        cv2.line(self.canvas, (p_x + 10, curr_y), (p_x + p_w - 10, curr_y), self.C_BORDER, 1)
-        curr_y += 18
-
-        # Direksiyon Hatası
-        err_str = f"{error:+4d} px" if road_detected else "YOL YOK"
-        err_color = self.C_GREEN if abs(error) <= 25 else (self.C_ORANGE if abs(error) <= 75 else self.C_RED)
-        cv2.putText(self.canvas, "Direksiyon Hatasi:", (p_x + 14, curr_y), cv2.FONT_HERSHEY_SIMPLEX, 0.40, self.C_TEXT_MUTED, 1, cv2.LINE_AA)
-        cv2.putText(self.canvas, err_str, (p_x + 175, curr_y), cv2.FONT_HERSHEY_SIMPLEX, 0.43, err_color, 1, cv2.LINE_AA)
-        curr_y += 20
-
-        # Motor PWM Barları (ters yön negatif değerleri de destekler)
-        left_bar_color = self.C_ORANGE if left_pwm < 0 else self.C_CYAN
-        right_bar_color = self.C_ORANGE if right_pwm < 0 else self.C_CYAN
-        cv2.putText(self.canvas, f"Sol PWM:{left_pwm:+4d}", (p_x + 14, curr_y), cv2.FONT_HERSHEY_SIMPLEX, 0.37, self.C_WHITE, 1, cv2.LINE_AA)
-        self.draw_progress_bar(p_x + 120, curr_y - 9, 135, 9, (abs(left_pwm) / 255.0) * 100, left_bar_color)
-        curr_y += 18
-
-        cv2.putText(self.canvas, f"Sag PWM:{right_pwm:+4d}", (p_x + 14, curr_y), cv2.FONT_HERSHEY_SIMPLEX, 0.37, self.C_WHITE, 1, cv2.LINE_AA)
-        self.draw_progress_bar(p_x + 120, curr_y - 9, 135, 9, (abs(right_pwm) / 255.0) * 100, right_bar_color)
-        curr_y += 24
-
-        # --- D. SON TESPİT EDİLEN LEVHA & GPS/PUSULA ---
-        cv2.putText(self.canvas, "Son Tespit:", (p_x + 14, curr_y), cv2.FONT_HERSHEY_SIMPLEX, 0.39, self.C_TEXT_MUTED, 1, cv2.LINE_AA)
-        sign_display = last_sign[:18] if last_sign else "Bekleniyor"
-        cv2.putText(self.canvas, sign_display, (p_x + 102, curr_y), cv2.FONT_HERSHEY_SIMPLEX, 0.40, self.C_ORANGE, 1, cv2.LINE_AA)
-        curr_y += 18
-
-        gps_color = self.C_GREEN if "FIX" in gps_badge else self.C_RED
-        cv2.putText(self.canvas, f"{gps_badge} | {heading_text}", (p_x + 14, curr_y), cv2.FONT_HERSHEY_SIMPLEX, 0.37, gps_color, 1, cv2.LINE_AA)
-        curr_y += 16
-
-        cv2.putText(self.canvas, mission_summary[:32], (p_x + 14, curr_y), cv2.FONT_HERSHEY_SIMPLEX, 0.35, self.C_WHITE, 1, cv2.LINE_AA)
-
-        # ==================== 3. ALT DURUM ÇUBUĞU (800x60) ====================
-        b_x, b_y, b_w, b_h = 10, 410, 780, 60
-        cv2.rectangle(self.canvas, (b_x, b_y), (b_x + b_w, b_y + b_h), self.C_PANEL, -1)
-        cv2.rectangle(self.canvas, (b_x, b_y), (b_x + b_w, b_y + b_h), self.C_BORDER, 1)
-
-        ard_text = "[+] ARD: BAGLI" if arduino_connected else "[-] ARD: SIM"
-        ard_color = self.C_GREEN if arduino_connected else self.C_ORANGE
-        cv2.putText(self.canvas, ard_text, (b_x + 15, b_y + 25), cv2.FONT_HERSHEY_SIMPLEX, 0.42, ard_color, 1, cv2.LINE_AA)
-
-        pad_text = "[+] PAD: BAGLI" if gamepad_connected else "[-] PAD: YOK"
-        pad_color = self.C_GREEN if gamepad_connected else self.C_ORANGE
-        cv2.putText(self.canvas, pad_text, (b_x + 175, b_y + 25), cv2.FONT_HERSHEY_SIMPLEX, 0.42, pad_color, 1, cv2.LINE_AA)
-
-        mqtt_text = "[+] MQTT: ONLINE" if mqtt_connected else "[-] MQTT: OFFLINE"
-        mqtt_color = self.C_GREEN if mqtt_connected else self.C_ORANGE
-        cv2.putText(self.canvas, mqtt_text, (b_x + 335, b_y + 25), cv2.FONT_HERSHEY_SIMPLEX, 0.42, mqtt_color, 1, cv2.LINE_AA)
-
-        time_str = datetime.datetime.now().strftime("%d.%m.%Y - %H:%M:%S")
-        cv2.putText(self.canvas, time_str, (b_x + 580, b_y + 25), cv2.FONT_HERSHEY_SIMPLEX, 0.42, self.C_TEXT_MUTED, 1, cv2.LINE_AA)
-
-        nav_info = f"MOD: {control_mode} | {action_status[:34]} | SOL:{left_pwm:+4d} SAG:{right_pwm:+4d} (MAX:{HARD_MAX_PWM})"
-        cv2.putText(self.canvas, nav_info, (b_x + 15, b_y + 48), cv2.FONT_HERSHEY_SIMPLEX, 0.41, self.C_WHITE, 1, cv2.LINE_AA)
-
-        return self.canvas
+# --- 4. 5-INCH (800x480) ÇİFT MODLU ARAYÜZ: `display_ui.py` (KOKPİT + CARS GÖZLER) ---
 
 
 def build_vehicle_telemetry_payload(
@@ -831,8 +634,10 @@ def main():
     parser.add_argument("--no-gamepad", action="store_true", help="Gamepad kontrolünü devre dışı bırak")
     parser.add_argument("--auto-start", action="store_true", help="Başlangıçta MANUEL yerine doğrudan OTONOM modda başla")
     parser.add_argument("--strict-mission", action="store_true", help="Gamepad ile otonom açılsa bile aktif MQTT görevi zorunlu olsun")
-    parser.add_argument("--gui", action="store_true", default=True, help="5 inç Kokpit Telemetri Arayüzünü Aç (Varsayılan: Açık)")
+    parser.add_argument("--gui", action="store_true", default=True, help="5 inç Kokpit / Gözler Arayüzünü Aç (Varsayılan: Açık)")
     parser.add_argument("--no-gui", dest="gui", action="store_false", help="Arayüzü kapat, yalnızca terminal telemetrisi")
+    parser.add_argument("--display-mode", type=str, default="cockpit", choices=["cockpit", "eyes"],
+                        help="Başlangıç ekran modu: cockpit (telemetri) veya eyes (Cars gözler)")
     parser.add_argument("--fullscreen", action="store_true", help="Arayüzü 5 inç ekranda tam ekran yap (Kiosk Modu)")
     args = parser.parse_args()
 
@@ -984,11 +789,13 @@ def main():
     yolo_thread.start()
 
     print("=" * 65)
-    print(">>> RASPBERRY PI 5 - HIBRIT OTONOM SURUS & KOKPIT BASLATILDI <<<")
-    print(">>> Kapatmak için 'q', Pusulayı mevcut rotaya hizalamak için 'c' <<<")
+    print(">>> RASPBERRY PI 5 - HIBRIT OTONOM SURUS & CIFT MODLU EKRAN <<<")
+    print(">>> Arayüz değiştirme: Ekrana DOKUN | Gamepad Back/R3 | 'm' / Space <<<")
+    print(">>> Kapatmak için 'q', Pusula kalibrasyonu için 'c' <<<")
     print("=" * 65)
 
-    dashboard = Dashboard5Inch(width=800, height=480)
+    initial_display = DisplayMode.EYES if args.display_mode == "eyes" else DisplayMode.COCKPIT
+    display_manager = DualDisplayManager(width=800, height=480, initial_mode=initial_display)
     window_name = "Otonom Kargo Araci - Kokpit"
 
     if args.gui:
@@ -997,6 +804,7 @@ def main():
             cv2.setWindowProperty(window_name, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
         else:
             cv2.resizeWindow(window_name, 800, 480)
+        cv2.setMouseCallback(window_name, display_manager.handle_mouse_event)
 
     islem_sayaci = 0
     last_mqtt_telemetry_ts = 0.0
@@ -1032,6 +840,7 @@ def main():
             if pad_snap is not None:
                 control_mode = pad_snap.mode
                 gamepad_connected = pad_snap.connected
+                display_manager.sync_gamepad_toggle(pad_snap.ui_toggle_count)
             else:
                 control_mode = ControlMode.ESTOP if admin_estop else ControlMode.AUTONOMOUS
                 gamepad_connected = False
@@ -1225,9 +1034,9 @@ def main():
                 f"[{mission_status}] {guidance.distance_remaining_m}m"
             )
 
-            # 6. Arayüz Çizimi ve Gösterimi
+            # 6. Arayüz Çizimi ve Gösterimi (KOKPİT <-> CARS GÖZLER)
             if args.gui:
-                dash_img = dashboard.render(
+                dash_img = display_manager.render(
                     frame=frame,
                     road_mask=road_mask,
                     detections=detections,
@@ -1249,12 +1058,16 @@ def main():
                     mission_summary=mission_summary,
                     control_mode=control_mode,
                     gamepad_connected=gamepad_connected,
+                    steering=(pad_snap.steering if pad_snap is not None else 0.0),
+                    throttle=(pad_snap.throttle if pad_snap is not None else 0.0),
                 )
 
                 cv2.imshow(window_name, dash_img)
                 key = cv2.waitKey(1) & 0xFF
                 if key == ord('q') or key == 27:  # q veya ESC
                     break
+                elif key == ord('m') or key == ord(' '):
+                    display_manager.toggle_mode(source="klavye")
                 elif key == ord('c') and guidance.has_active_route:
                     new_off = telemetry_client.heading_fuser.calibrate_to_true_heading(guidance.target_bearing_deg)
                     print(f"[*] Pusula hedef rota yönüne ({guidance.target_bearing_deg:.1f}°) kalibre edildi. Offset: {new_off:+.1f}°")
