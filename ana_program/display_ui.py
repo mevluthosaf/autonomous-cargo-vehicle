@@ -335,13 +335,21 @@ class Dashboard5Inch:
 
 
 # =============================================================================
-# MODE 2: PIXAR "CARS"-INSPIRED ANIMATED WINDSHIELD EYES (800x480)
+# MODE 2: REALISTIC PIXAR-3D "CARS" WINDSHIELD EYES (CRIMSON RED, 800x480)
 # =============================================================================
 class CarsEyesRenderer:
     """
-    Expressive Pixar 'Cars'-style front windshield eyes for the 5-inch screen.
-    Reacts live to steering, acceleration, reverse, autonomous road error,
-    obstacles, and E-Stop with smooth 25 FPS gaze and natural blinking.
+    Realistic 3D-shaded crimson-red Pixar 'Cars'-style front windshield eyes.
+
+    Heavy shaders (fibrous procedural irises, dual spherical 3D sclera shading,
+    feathered glass reflections, obsidian+white chassis frame) are precomputed
+    once at startup so 25 FPS rendering stays ultra-fast on Raspberry Pi 5.
+
+    Front-facing gaze convention:
+      - Turning RIGHT (steering > 0 / road_error_px > 0) shifts eyes to
+        viewer's LEFT (vehicle's physical RIGHT).
+      - Turning LEFT  (steering < 0 / road_error_px < 0) shifts eyes to
+        viewer's RIGHT (vehicle's physical LEFT).
     """
 
     def __init__(self, width: int = 800, height: int = 480) -> None:
@@ -368,8 +376,36 @@ class CarsEyesRenderer:
         self._idle_target_y: float = 0.0
         self._next_idle_ts: float = now + 2.0
 
-        # Precompute static windshield frame & white glass mask for fast RPi compositing
+        # Precompute static windshield frame, 3D sclera, and realistic red iris sprites
         self._bg_template, self._glass_mask, self._glass_poly = self._build_windshield_template()
+        self._sclera_template = self._build_sclera_template()
+        self._refl_overlay = self._build_glass_reflection()
+
+        self._iris_size = 188
+        self._iris_crimson = self._build_iris_sprite(
+            size=self._iris_size,
+            deep_bgr=(14, 16, 108),
+            mid_bgr=(24, 30, 195),
+            bright_bgr=(58, 72, 250),
+            caustic_bgr=(72, 95, 255),
+            pupil_scale=1.0,
+        )
+        self._iris_amber_red = self._build_iris_sprite(
+            size=self._iris_size,
+            deep_bgr=(12, 24, 128),
+            mid_bgr=(22, 68, 222),
+            bright_bgr=(48, 128, 255),
+            caustic_bgr=(85, 175, 255),
+            pupil_scale=0.90,
+        )
+        self._iris_alert_red = self._build_iris_sprite(
+            size=self._iris_size,
+            deep_bgr=(18, 12, 145),
+            mid_bgr=(32, 26, 238),
+            bright_bgr=(78, 86, 255),
+            caustic_bgr=(118, 132, 255),
+            pupil_scale=0.82,
+        )
 
     def _build_windshield_template(self) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         w, h = self.width, self.height
@@ -378,12 +414,12 @@ class CarsEyesRenderer:
         # Stealth obsidian metallic black chassis body (matches all-black vehicle!)
         for y in range(h):
             t = y / float(h)
-            b = int(10 + 18 * (1.0 - t))
-            g = int(11 + 16 * (1.0 - t))
-            r = int(13 + 15 * (1.0 - t))
+            b = int(9 + 19 * (1.0 - t))
+            g = int(10 + 17 * (1.0 - t))
+            r = int(12 + 16 * (1.0 - t))
             bg[y, :] = (b, g, r)
 
-        # Subtle pearl-white top cargo lid trim strip (matches white top lid!)
+        # Pearl-white top cargo lid trim strip (matches white top lid!)
         lid_trim = np.array(
             [
                 [0, 0],
@@ -419,7 +455,7 @@ class CarsEyesRenderer:
 
         # Dark rubber windshield gasket + crisp brushed silver-white outer pinstripe
         cv2.fillPoly(bg, [poly], (18, 20, 24), lineType=cv2.LINE_AA)
-        cv2.polylines(bg, [poly], True, (12, 14, 18), 20, cv2.LINE_AA)
+        cv2.polylines(bg, [poly], True, (10, 12, 16), 22, cv2.LINE_AA)
         cv2.polylines(bg, [poly], True, (175, 184, 198), 3, cv2.LINE_AA)
 
         # Inner glossy white sclera windshield mask
@@ -439,6 +475,173 @@ class CarsEyesRenderer:
 
         return bg, glass_mask, inner_poly
 
+    def _build_sclera_template(self) -> np.ndarray:
+        """
+        Precompute realistic 3D dual-eyeball sclera shading with soft spherical
+        dome lighting, subtle organic nose-bridge recess, and inner rim occlusion.
+        """
+        w, h = self.width, self.height
+        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+
+        # Dual spherical dome highlight centers slightly upper-left (3D studio light)
+        d1 = np.sqrt(((xx - (w * 0.31)) / 215.0) ** 2 + ((yy - (h * 0.44)) / 185.0) ** 2)
+        d2 = np.sqrt(((xx - (w * 0.69)) / 215.0) ** 2 + ((yy - (h * 0.44)) / 185.0) ** 2)
+        dome = np.minimum(d1, d2)
+        shade = 1.0 - 0.24 * np.clip(dome ** 1.65, 0.0, 1.35)
+
+        # Soft vertical curvature shading
+        v_norm = np.clip((yy - 50.0) / float(max(1, h - 100)), 0.0, 1.0)
+        shade *= 1.0 - 0.14 * (v_norm ** 1.8)
+
+        # Subtle organic center bridge recess separating the two eyes
+        bridge_dist = np.abs(xx - (w * 0.5)) / 42.0
+        bridge_shadow = np.exp(-(bridge_dist ** 2) * 1.45) * 0.22
+        shade -= bridge_shadow
+
+        # Inner windshield perimeter ambient occlusion
+        dist_from_mask = cv2.distanceTransform(self._glass_mask, cv2.DIST_L2, 5)
+        ao = np.clip(dist_from_mask / 48.0, 0.0, 1.0)
+        shade *= 0.72 + 0.28 * (ao ** 0.75)
+
+        shade = np.clip(shade, 0.45, 1.0)
+
+        # Slightly cool-ivory realistic sclera tint (BGR)
+        sclera = np.zeros((h, w, 3), dtype=np.uint8)
+        sclera[:, :, 0] = np.clip(shade * 250.0, 0, 255).astype(np.uint8)
+        sclera[:, :, 1] = np.clip(shade * 246.0, 0, 255).astype(np.uint8)
+        sclera[:, :, 2] = np.clip(shade * 244.0, 0, 255).astype(np.uint8)
+
+        # Delicate center crease line softly blurred for realism
+        crease = np.zeros((h, w), dtype=np.uint8)
+        cv2.line(crease, (w // 2, 58), (w // 2, h - 68), 32, 3, cv2.LINE_AA)
+        crease = cv2.GaussianBlur(crease, (9, 9), 0)
+        sclera = cv2.subtract(sclera, np.dstack([crease, crease, crease]))
+
+        return sclera
+
+    def _build_glass_reflection(self) -> np.ndarray:
+        """Precompute soft feathered diagonal windshield glass sheen."""
+        w, h = self.width, self.height
+        refl = np.zeros((h, w, 3), dtype=np.uint8)
+        poly1 = np.array([[105, 36], [195, 36], [80, h - 42], [-10, h - 42]], dtype=np.int32)
+        poly2 = np.array([[215, 36], [242, 36], [128, h - 42], [100, h - 42]], dtype=np.int32)
+        cv2.fillPoly(refl, [poly1], (255, 255, 255), lineType=cv2.LINE_AA)
+        cv2.fillPoly(refl, [poly2], (200, 210, 220), lineType=cv2.LINE_AA)
+        refl = cv2.GaussianBlur(refl, (17, 17), 0)
+        return refl
+
+    def _build_iris_sprite(
+        self,
+        size: int,
+        deep_bgr: Tuple[int, int, int],
+        mid_bgr: Tuple[int, int, int],
+        bright_bgr: Tuple[int, int, int],
+        caustic_bgr: Tuple[int, int, int],
+        pupil_scale: float = 1.0,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """
+        Procedurally synthesize a photorealistic fibrous crimson iris sprite
+        in polar coordinates with limbal ring, stroma fibers, collarette,
+        lower caustic glow, velvet pupil, and curved corneal reflections.
+        """
+        half = size / 2.0
+        yy, xx = np.mgrid[0:size, 0:size].astype(np.float32)
+        # Slightly vertically oval automotive Pixar iris shape
+        nx = (xx - half) / (half * 0.88)
+        ny = (yy - half) / (half * 0.96)
+        r = np.sqrt(nx * nx + ny * ny)
+        theta = np.arctan2(ny, nx)
+
+        # Multi-frequency radial stroma fibers for organic realism
+        fibers_a = 0.5 + 0.5 * np.sin(theta * 19.0 + r * 3.8 + 0.6 * np.sin(theta * 7.0))
+        fibers_b = 0.5 + 0.5 * np.cos(theta * 41.0 - r * 5.2 + 0.5 * np.cos(theta * 13.0))
+        fibers_c = 0.5 + 0.5 * np.sin(theta * 73.0 + r * 9.0)
+        fiber_tex = 0.48 * fibers_a + 0.34 * fibers_b + 0.18 * fibers_c
+
+        # Organic wavy collarette ring around r ≈ 0.54
+        collarette_r = 0.53 + 0.025 * np.sin(theta * 11.0) + 0.015 * np.cos(theta * 23.0)
+        collarette = np.exp(-((r - collarette_r) / 0.075) ** 2)
+
+        # Base radial color blend: mid -> bright stroma -> dark limbal edge
+        deep = np.array(deep_bgr, dtype=np.float32)
+        mid = np.array(mid_bgr, dtype=np.float32)
+        bright = np.array(bright_bgr, dtype=np.float32)
+        caustic = np.array(caustic_bgr, dtype=np.float32)
+
+        iris_rgb = np.zeros((size, size, 3), dtype=np.float32)
+        for c in range(3):
+            col = mid[c] + (bright[c] - mid[c]) * (fiber_tex * 0.82 + collarette * 0.38)
+            # Subtle inner dark crypt ring near pupil edge
+            pupil_shadow = np.exp(-((r - (0.37 * pupil_scale)) / 0.09) ** 2) * 0.32
+            col *= 1.0 - pupil_shadow
+            # Lower hemisphere luminous caustic refraction (opposite top light!)
+            lower_mask = np.clip((ny - 0.05) / 0.78, 0.0, 1.0)
+            caustic_band = lower_mask * np.exp(-((r - 0.62) / 0.24) ** 2)
+            col = col * (1.0 - 0.55 * caustic_band) + caustic[c] * (0.55 * caustic_band)
+            # Dark feathered limbal outer border (r in 0.80..1.0)
+            limbal = np.clip((r - 0.76) / 0.21, 0.0, 1.0) ** 1.4
+            col = col * (1.0 - limbal) + deep[c] * limbal
+            iris_rgb[:, :, c] = col
+
+        # Slight top inner shadow inside the cornea for 3D depth
+        top_shade = 1.0 - 0.38 * np.clip((-ny - 0.15) / 0.85, 0.0, 1.0)
+        iris_rgb *= top_shade[:, :, np.newaxis]
+
+        # Crisp deep velvet pupil with subtle anti-aliased edge
+        pr = 0.38 * pupil_scale
+        pupil_alpha = np.clip((pr + 0.025 - r) / 0.035, 0.0, 1.0)
+        pupil_col = np.array([6.0, 6.0, 10.0], dtype=np.float32)
+        iris_rgb = iris_rgb * (1.0 - pupil_alpha[:, :, np.newaxis]) + pupil_col * pupil_alpha[:, :, np.newaxis]
+
+        # Soft outer circular sprite alpha fading smoothly into sclera
+        alpha = np.clip((1.015 - r) / 0.055, 0.0, 1.0)
+
+        # Convert to uint8 and paint glossy curved corneal catchlights
+        sprite = np.clip(iris_rgb, 0, 255).astype(np.uint8)
+        cx, cy = int(half), int(half)
+
+        # Main upper-left studio window specular reflection + small crisp companion glint
+        glint = np.zeros((size, size, 3), dtype=np.uint8)
+        cv2.ellipse(glint, (cx - 28, cy - 30), (19, 13), -32, 0, 360, (255, 255, 255), -1, cv2.LINE_AA)
+        cv2.circle(glint, (cx - 2, cy - 44), 5, (248, 248, 255), -1, cv2.LINE_AA)
+        # Small warm lower-right corneal bounce highlight
+        cv2.circle(glint, (cx + 26, cy + 22), 7, (255, 246, 246), -1, cv2.LINE_AA)
+        cv2.circle(glint, (cx + 38, cy + 10), 3, (250, 235, 235), -1, cv2.LINE_AA)
+        # Slight soft bloom around specular reflections
+        glint_blur = cv2.GaussianBlur(glint, (11, 11), 0)
+        sprite = cv2.add(sprite, cv2.addWeighted(glint, 0.92, glint_blur, 0.35, 0))
+
+        # Keep highlights strictly inside the circular eye boundary
+        alpha_3 = alpha[:, :, np.newaxis]
+        return sprite, alpha_3.astype(np.float32)
+
+    def _blit_iris(self, dst: np.ndarray, sprite: np.ndarray, alpha_3: np.ndarray, cx: int, cy: int) -> None:
+        """Fast ROI alpha-blend of precomputed iris sprite onto sclera."""
+        sh, sw = sprite.shape[:2]
+        dh, dw = dst.shape[:2]
+        x1 = cx - sw // 2
+        y1 = cy - sh // 2
+        x2 = x1 + sw
+        y2 = y1 + sh
+
+        # Clip to frame bounds
+        sx1 = max(0, -x1)
+        sy1 = max(0, -y1)
+        sx2 = sw - max(0, x2 - dw)
+        sy2 = sh - max(0, y2 - dh)
+        dx1 = max(0, x1)
+        dy1 = max(0, y1)
+        dx2 = min(dw, x2)
+        dy2 = min(dh, y2)
+
+        if dx2 <= dx1 or dy2 <= dy1:
+            return
+
+        roi = dst[dy1:dy2, dx1:dx2].astype(np.float32)
+        src = sprite[sy1:sy2, sx1:sx2].astype(np.float32)
+        a = alpha_3[sy1:sy2, sx1:sx2]
+        dst[dy1:dy2, dx1:dx2] = np.clip(roi * (1.0 - a) + src * a, 0, 255).astype(np.uint8)
+
     def _compute_blink(self, now: float) -> float:
         if self._blink_start_ts is None:
             if now >= self._next_blink_ts:
@@ -452,7 +655,6 @@ class CarsEyesRenderer:
             self._next_blink_ts = now + random.uniform(3.0, 5.5)
             return 0.0
 
-        # Smooth sine close-and-open bell curve
         phase = elapsed / self._blink_duration
         return math.sin(math.pi * phase)
 
@@ -472,7 +674,7 @@ class CarsEyesRenderer:
         t_now = time.monotonic() if now is None else now
         w, h = self.width, self.height
 
-        # 1. Determine target mood, gaze, and iris palette from live vehicle state
+        # 1. Determine target mood, gaze, and crimson iris sprite from vehicle state
         is_estop = emergency_stop or control_mode == "ESTOP" or "ACIL DUR" in action_status
         is_obstacle = (not is_estop) and (
             "ENGEL" in action_status or "DUR LEVHASI" in action_status or "ACIL FREN" in action_status
@@ -480,27 +682,24 @@ class CarsEyesRenderer:
         is_reversing = (left_pwm < -10 and right_pwm < -10) or throttle < -0.2
         is_moving = abs(left_pwm) > 10 or abs(right_pwm) > 10
 
+        iris_sprite, iris_alpha = self._iris_crimson
+
         if is_estop:
             target_x, target_y = 0.0, 0.05
             target_lid_top = 0.30
             target_lid_bot = 0.14
-            target_brow = 0.85  # Strong angled serious/alert brows
+            target_brow = 0.88  # Sharp intense V-brow
             target_pupil = 0.82
-            pulse = 0.5 + 0.5 * math.sin(t_now * 7.0)
-            iris_outer = (25, 30, int(185 + 60 * pulse))
-            iris_inner = (75, 125, 255)
-            iris_ring_glow = (150, 200, 255)
+            iris_sprite, iris_alpha = self._iris_alert_red
             pill_text = "ACIL DUR"
             pill_color = (60, 60, 245)
         elif is_obstacle:
-            target_x, target_y = 0.0, 0.12
-            target_lid_top = 0.04
-            target_lid_bot = 0.04
-            target_brow = -0.55  # Raised startled brows
-            target_pupil = 0.78
-            iris_outer = (20, 130, 235)
-            iris_inner = (80, 210, 255)
-            iris_ring_glow = (175, 238, 255)
+            target_x, target_y = 0.0, 0.10
+            target_lid_top = 0.05
+            target_lid_bot = 0.05
+            target_brow = -0.52  # Wide startled brow
+            target_pupil = 0.88
+            iris_sprite, iris_alpha = self._iris_amber_red
             pill_text = "ENGEL / DUR"
             pill_color = (30, 180, 255)
         elif control_mode == "AUTONOMOUS":
@@ -512,11 +711,9 @@ class CarsEyesRenderer:
                 target_y = 0.08
             target_lid_top = 0.18
             target_lid_bot = 0.12  # Confident slight smile squint
-            target_brow = 0.28     # Focused sporty look
+            target_brow = 0.32     # Focused sporty look
             target_pupil = 1.0
-            iris_outer = (210, 130, 20)   # Electric ice-cyan / storm blue (BGR)
-            iris_inner = (255, 225, 100)  # Bright luminous cyan (BGR)
-            iris_ring_glow = (255, 250, 225)
+            iris_sprite, iris_alpha = self._iris_crimson
             pill_text = "OTONOM"
             pill_color = (160, 235, 95)
         else:
@@ -524,10 +721,10 @@ class CarsEyesRenderer:
                 target_x = max(-1.0, min(1.0, steering))
                 if abs(target_x) < 0.08 and (left_pwm != right_pwm):
                     target_x = max(-1.0, min(1.0, (left_pwm - right_pwm) / float(max(1, HARD_MAX_PWM))))
-                target_y = 0.25 if is_reversing else (-0.12 * max(0.0, throttle))
-                target_lid_top = 0.26 if is_reversing else 0.10
+                target_y = 0.24 if is_reversing else (-0.12 * max(0.0, throttle))
+                target_lid_top = 0.26 if is_reversing else 0.12
                 target_lid_bot = 0.16 if is_reversing else 0.10
-                target_brow = 0.22 if is_reversing else -0.05
+                target_brow = 0.24 if is_reversing else 0.10
             else:
                 if t_now >= self._next_idle_ts:
                     self._idle_target_x = random.uniform(-0.55, 0.55)
@@ -535,27 +732,22 @@ class CarsEyesRenderer:
                     self._next_idle_ts = t_now + random.uniform(2.0, 4.2)
                 target_x = self._idle_target_x
                 target_y = self._idle_target_y
-                target_lid_top = 0.12
+                target_lid_top = 0.14
                 target_lid_bot = 0.10
-                target_brow = -0.05
-            target_pupil = 1.05
+                target_brow = 0.12
+            target_pupil = 1.0
             if is_reversing:
-                iris_outer = (25, 130, 220)   # Warm amber accent while reversing
-                iris_inner = (85, 210, 255)
-                iris_ring_glow = (180, 235, 255)
+                iris_sprite, iris_alpha = self._iris_amber_red
                 pill_text = "GERI"
                 pill_color = (30, 180, 255)
             else:
-                iris_outer = (195, 155, 75)   # Crisp glacier silver-blue
-                iris_inner = (252, 235, 175)
-                iris_ring_glow = (255, 252, 245)
+                iris_sprite, iris_alpha = self._iris_crimson
                 pill_text = "MANUEL"
                 pill_color = (245, 248, 252)
 
         # 2. Smooth exponential interpolation
-        alpha = 0.22
-        self._gaze_x += (target_x - self._gaze_x) * alpha
-        self._gaze_y += (target_y - self._gaze_y) * alpha
+        self._gaze_x += (target_x - self._gaze_x) * 0.24
+        self._gaze_y += (target_y - self._gaze_y) * 0.22
         self._lid_top += (target_lid_top - self._lid_top) * 0.18
         self._lid_bot += (target_lid_bot - self._lid_bot) * 0.18
         self._brow_angle += (target_brow - self._brow_angle) * 0.18
@@ -563,99 +755,80 @@ class CarsEyesRenderer:
 
         blink = 0.0 if is_estop else self._compute_blink(t_now)
 
-        # 3. Compose windshield sclera (white glass with soft vertical gradient)
-        glass = np.zeros((h, w, 3), dtype=np.uint8)
-        for y in range(40, h - 40):
-            t = (y - 40) / float(max(1, h - 80))
-            v = int(252 - 26 * (t ** 1.4))
-            glass[y, :] = (min(255, v + 3), v, max(0, v - 4))
+        # 3. Start from precomputed 3D-shaded dual-eyeball sclera
+        glass = self._sclera_template.copy()
 
-        # Soft blended center shadow separating left & right eyes (Pixar Cars style)
-        bridge = np.zeros_like(glass)
-        cv2.ellipse(bridge, (w // 2, 240), (30, 185), 0, 0, 360, (35, 38, 42), -1, cv2.LINE_AA)
-        bridge = cv2.GaussianBlur(bridge, (31, 31), 0)
-        glass = cv2.subtract(glass, bridge)
-        cv2.line(glass, (w // 2, 65), (w // 2, h - 75), (205, 202, 200), 2, cv2.LINE_AA)
+        # 4. Composite realistic procedural crimson irises (MIRRORED for front-facing screen!)
+        # Vehicle RIGHT (gaze_x > 0) -> screen LEFT (gaze_dx < 0)
+        # Vehicle LEFT  (gaze_x < 0) -> screen RIGHT (gaze_dx > 0)
+        gaze_dx = -int(round(self._gaze_x * 70))
+        gaze_dy = int(round(self._gaze_y * 36))
 
-        # 4. Draw Left & Right Expressive Irises + Pupils + Dual Specular Catchlights
-        gaze_dx = int(round(self._gaze_x * 68))
-        gaze_dy = int(round(self._gaze_y * 38))
         eye_centers = [
-            (w // 2 - 150 + gaze_dx, 245 + gaze_dy),
-            (w // 2 + 150 + gaze_dx, 245 + gaze_dy),
+            (w // 2 - 148 + gaze_dx, 246 + gaze_dy),
+            (w // 2 + 148 + gaze_dx, 246 + gaze_dy),
         ]
 
-        iris_rx, iris_ry = 76, 84
-        pupil_r = int(round(36 * self._pupil_scale))
+        # Subtle pulsing red radiance around irises on sclera BEFORE blitting (keeps pupils jet-black & glints pure white!)
+        if is_estop:
+            pulse = 0.5 + 0.5 * math.sin(t_now * 7.0)
+            aura = np.zeros_like(glass)
+            for cx, cy in eye_centers:
+                cv2.circle(aura, (cx, cy), 98, (28, 32, int(85 + 75 * pulse)), -1, cv2.LINE_AA)
+            aura = cv2.GaussianBlur(aura, (41, 41), 0)
+            glass = cv2.subtract(glass, np.dstack([aura[:, :, 2] // 2, aura[:, :, 2] // 2, np.zeros((h, w), dtype=np.uint8)]))
+            glass = cv2.add(glass, aura)
 
         for cx, cy in eye_centers:
-            # Soft ambient shadow around iris
-            cv2.ellipse(glass, (cx, cy), (iris_rx + 5, iris_ry + 5), 0, 0, 360, (175, 175, 180), -1, cv2.LINE_AA)
-            # Dark limbal outer ring
-            cv2.ellipse(glass, (cx, cy), (iris_rx, iris_ry), 0, 0, 360, (40, 32, 22), -1, cv2.LINE_AA)
-            # Primary colored iris
-            cv2.ellipse(glass, (cx, cy), (iris_rx - 6, iris_ry - 6), 0, 0, 360, iris_outer, -1, cv2.LINE_AA)
-            # Inner bright luminous iris glow
-            cv2.ellipse(glass, (cx, cy + 10), (iris_rx - 20, iris_ry - 22), 0, 0, 360, iris_inner, -1, cv2.LINE_AA)
-            # Subtle radial iris highlight arc (color-matched to iris mood)
-            cv2.ellipse(glass, (cx, cy), (iris_rx - 14, iris_ry - 14), 0, 20, 160, iris_ring_glow, 3, cv2.LINE_AA)
-            # Crisp deep black pupil
-            cv2.circle(glass, (cx, cy), pupil_r, (12, 12, 16), -1, cv2.LINE_AA)
-            # Dual glossy white Pixar specular catchlights
-            cv2.ellipse(glass, (cx - 24, cy - 26), (17, 13), -25, 0, 360, (255, 255, 255), -1, cv2.LINE_AA)
-            cv2.circle(glass, (cx + 22, cy + 20), 7, (250, 250, 255), -1, cv2.LINE_AA)
+            # Soft ambient shadow beneath iris rim for physical depth on sclera
+            shadow_mask = np.zeros((h, w), dtype=np.uint8)
+            cv2.ellipse(shadow_mask, (cx, cy + 4), (82, 88), 0, 0, 360, 42, -1, cv2.LINE_AA)
+            shadow_mask = cv2.GaussianBlur(shadow_mask, (17, 17), 0)
+            glass = cv2.subtract(glass, np.dstack([shadow_mask, shadow_mask, shadow_mask]))
 
-        # 5. Expressive Upper & Lower Eyelids (stealth obsidian black + brushed silver rim)
+            # Alpha-blend realistic crimson iris sprite
+            self._blit_iris(glass, iris_sprite, iris_alpha, cx, cy)
+
+        # 5. Smooth organic 41-point upper & lower eyelids + DYNAMIC cast shadow
         eff_top = max(self._lid_top, blink * 0.96)
         eff_bot = max(self._lid_bot, blink * 0.25)
 
-        lid_color = (18, 21, 27)
-        lid_edge = (8, 10, 14)
-        lid_highlight = (170, 180, 195)
-
-        top_base_y = int(68 + eff_top * 285)
-        brow_dip = int(self._brow_angle * 58)
-        top_lid_poly = np.array(
-            [
-                [0, 0],
-                [w, 0],
-                [w, top_base_y - brow_dip // 2],
-                [w - 110, top_base_y - brow_dip // 3],
-                [w // 2, top_base_y + brow_dip],
-                [110, top_base_y - brow_dip // 3],
-                [0, top_base_y - brow_dip // 2],
-            ],
-            dtype=np.int32,
-        )
-        cv2.fillPoly(glass, [top_lid_poly], lid_color, lineType=cv2.LINE_AA)
-        lid_curve = np.array(
-            [
-                [20, top_base_y - brow_dip // 2],
-                [110, top_base_y - brow_dip // 3],
-                [w // 2, top_base_y + brow_dip],
-                [w - 110, top_base_y - brow_dip // 3],
-                [w - 20, top_base_y - brow_dip // 2],
-            ],
-            dtype=np.int32,
-        )
-        cv2.polylines(glass, [lid_curve], False, lid_edge, 7, cv2.LINE_AA)
-        cv2.polylines(glass, [lid_curve - np.array([0, 8])], False, lid_highlight, 2, cv2.LINE_AA)
-
-        bot_base_y = int((h - 62) - eff_bot * 135)
         xs = np.linspace(0, w, 41)
-        # Smooth cosine cheek arc (no sharp polygon corners)
-        norm_x = (xs - (w / 2.0)) / (w / 2.0)
-        ys = bot_base_y + 10.0 * (norm_x ** 2) - 6.0 * np.cos(norm_x * math.pi)
-        bot_curve = np.column_stack([xs, ys]).astype(np.int32)
+        norm_x = (xs - (w / 2.0)) / (w / 2.0)  # -1 .. +1
+        top_base_y = 66.0 + eff_top * 288.0
+        brow_dip = self._brow_angle * 62.0
+        # Smooth organic brow arch dipping smoothly toward the bridge
+        arch = np.cos(norm_x * math.pi * 0.5)
+        upper_ys = top_base_y + brow_dip * (arch ** 1.35) - 18.0 * (norm_x ** 2)
+        top_curve = np.column_stack([xs, upper_ys]).astype(np.int32)
+        top_lid_poly = np.vstack([[[0, 0], [w, 0]], top_curve[::-1]]).astype(np.int32)
+
+        # Dynamic translucent cast shadow directly underneath the upper eyelid curve
+        shadow_band = np.zeros((h, w), dtype=np.uint8)
+        cv2.polylines(shadow_band, [top_curve + np.array([0, 14])], False, 96, 30, cv2.LINE_AA)
+        shadow_band = cv2.GaussianBlur(shadow_band, (27, 27), 0)
+        glass = cv2.subtract(glass, np.dstack([shadow_band, shadow_band, shadow_band]))
+
+        # Fill stealth obsidian carbon-black upper eyelid
+        lid_color = (17, 20, 26)
+        lid_edge = (7, 9, 13)
+        lid_highlight = (165, 175, 192)
+        cv2.fillPoly(glass, [top_lid_poly], lid_color, lineType=cv2.LINE_AA)
+        # Subtle satin sheen inside upper eyelid
+        cv2.polylines(glass, [top_curve - np.array([0, 9])], False, (52, 58, 68), 6, cv2.LINE_AA)
+        cv2.polylines(glass, [top_curve], False, lid_edge, 6, cv2.LINE_AA)
+        cv2.polylines(glass, [top_curve - np.array([0, 6])], False, lid_highlight, 2, cv2.LINE_AA)
+
+        # Smooth cosine lower eyelid arc
+        bot_base_y = (h - 62.0) - eff_bot * 135.0
+        bot_ys = bot_base_y + 10.0 * (norm_x ** 2) - 6.0 * np.cos(norm_x * math.pi)
+        bot_curve = np.column_stack([xs, bot_ys]).astype(np.int32)
         bot_lid_poly = np.vstack([[[0, h], [w, h]], bot_curve[::-1]]).astype(np.int32)
         cv2.fillPoly(glass, [bot_lid_poly], lid_color, lineType=cv2.LINE_AA)
         cv2.polylines(glass, [bot_curve], False, lid_edge, 5, cv2.LINE_AA)
 
-        # Soft diagonal glossy windshield reflection streak
-        refl = np.zeros_like(glass)
-        refl_poly = np.array([[110, 40], [205, 40], [85, h - 50], [0, h - 50]], dtype=np.int32)
-        cv2.fillPoly(refl, [refl_poly], (255, 255, 255), lineType=cv2.LINE_AA)
-        glass = cv2.addWeighted(glass, 1.0, refl, 0.08, 0)
+        # Soft feathered windshield glass reflection sheen
+        glass = cv2.addWeighted(glass, 1.0, self._refl_overlay, 0.08, 0)
 
         # 6. Composite glass inside the automotive windshield template
         np.copyto(self.canvas, self._bg_template)
@@ -663,7 +836,7 @@ class CarsEyesRenderer:
         self.canvas[mask_bool] = glass[mask_bool]
 
         # Re-draw crisp inner windshield rim over seam
-        cv2.polylines(self.canvas, [self._glass_poly], True, (22, 22, 26), 5, cv2.LINE_AA)
+        cv2.polylines(self.canvas, [self._glass_poly], True, (18, 20, 24), 5, cv2.LINE_AA)
 
         # 7. Clean bottom bezel state pill + subtle right-corner touch hint
         font = cv2.FONT_HERSHEY_SIMPLEX

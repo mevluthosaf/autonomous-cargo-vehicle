@@ -622,6 +622,39 @@ class TestDualDisplayUI(unittest.TestCase):
         self.assertTrue(mgr.sync_gamepad_toggle(2))
         self.assertEqual(mgr.mode, DisplayMode.EYES)
 
+    def test_eyes_gaze_direction_matches_front_facing_vehicle(self):
+        import numpy as np
+        from display_ui import CarsEyesRenderer
+
+        def _red_eye_centroid_x(img: np.ndarray) -> float:
+            # Measure horizontal centroid of crimson irises inside the windshield ROI
+            roi = img[120:390, :, :]
+            b, g, r = roi[:, :, 0].astype(np.int16), roi[:, :, 1].astype(np.int16), roi[:, :, 2].astype(np.int16)
+            mask = (r - g > 90) & (r - b > 90)
+            xs = np.where(mask)[1]
+            self.assertGreater(len(xs), 500)
+            return float(np.mean(xs))
+
+        # Neutral center
+        r_center = CarsEyesRenderer()
+        for _ in range(30):
+            img_c = r_center.render(control_mode="MANUAL", steering=0.0, throttle=0.5, now=1.0)
+        cx_center = _red_eye_centroid_x(img_c)
+
+        # Turning RIGHT (steering = +1.0) -> front-facing screen MUST shift eyes to viewer's LEFT (< center)
+        r_right = CarsEyesRenderer()
+        for _ in range(30):
+            img_r = r_right.render(control_mode="MANUAL", steering=1.0, throttle=0.5, now=1.0)
+        cx_right = _red_eye_centroid_x(img_r)
+        self.assertLess(cx_right, cx_center - 25.0)
+
+        # Turning LEFT (steering = -1.0) -> front-facing screen MUST shift eyes to viewer's RIGHT (> center)
+        r_left = CarsEyesRenderer()
+        for _ in range(30):
+            img_l = r_left.render(control_mode="MANUAL", steering=-1.0, throttle=0.5, now=1.0)
+        cx_left = _red_eye_centroid_x(img_l)
+        self.assertGreater(cx_left, cx_center + 25.0)
+
 
 class TestArbiterPowerCap(unittest.TestCase):
     def test_arbiter_clamps_high_requested_max_speed(self):
