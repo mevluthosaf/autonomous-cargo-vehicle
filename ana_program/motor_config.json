@@ -1,0 +1,7 @@
+{
+  "invert_left": false,
+  "invert_right": false,
+  "swap_left_right": true,
+  "max_pwm": 175,
+  "gamepad_profile": "standard"
+}
