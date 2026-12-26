@@ -11,10 +11,12 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(BASE_DIR)
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
-VENV_PYTHON = os.path.join(PROJECT_ROOT, ".venv", "bin", "python")
+VENV_DIR = os.path.join(PROJECT_ROOT, ".venv")
+VENV_PYTHON = os.path.join(VENV_DIR, "bin", "python")
 
-# Eğer betik .venv dışındaki bir Python yorumlayıcısıyla çağrıldıysa, otomatik olarak .venv ile yeniden başlat:
-if os.path.exists(VENV_PYTHON) and os.path.realpath(sys.executable) != os.path.realpath(VENV_PYTHON):
+# Eğer betik .venv dışındaki bir Python yorumlayıcısıyla çağrıldıysa, otomatik olarak .venv ile yeniden başlat
+# (realpath(executable) symlink nedeniyle sistem Python'u ile aynı döner; bu yüzden sys.prefix kontrol edilir):
+if os.path.exists(VENV_PYTHON) and os.path.realpath(sys.prefix) != os.path.realpath(VENV_DIR):
     os.execv(VENV_PYTHON, [VENV_PYTHON] + sys.argv)
 
 import warnings

@@ -20,8 +20,9 @@ PROJECT_ROOT = os.path.dirname(BASE_DIR)
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
-VENV_PYTHON = os.path.join(PROJECT_ROOT, ".venv", "bin", "python")
-if os.path.exists(VENV_PYTHON) and os.path.realpath(sys.executable) != os.path.realpath(VENV_PYTHON):
+VENV_DIR = os.path.join(PROJECT_ROOT, ".venv")
+VENV_PYTHON = os.path.join(VENV_DIR, "bin", "python")
+if os.path.exists(VENV_PYTHON) and os.path.realpath(sys.prefix) != os.path.realpath(VENV_DIR):
     os.execv(VENV_PYTHON, [VENV_PYTHON] + sys.argv)
 
 from motor_safety import (
