@@ -234,6 +234,8 @@ class TelemetryClient:
         buffer_size: int = 4096,
         socket_timeout_s: float = 0.25,
         heading_offset_deg: float = 0.0,
+        pitch_offset_deg: float = 0.0,
+        roll_offset_deg: float = 0.0,
         on_packet: Optional[Callable[[TelemetrySnapshot], None]] = None,
     ) -> None:
         self.host = host
@@ -242,6 +244,8 @@ class TelemetryClient:
         self.socket_timeout_s = socket_timeout_s
         self._on_packet = on_packet
         self.heading_fuser = HeadingFuser(mounting_offset_deg=heading_offset_deg)
+        self.pitch_offset_deg: float = float(pitch_offset_deg)
+        self.roll_offset_deg: float = float(roll_offset_deg)
 
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -249,9 +253,23 @@ class TelemetryClient:
         self._sock: Optional[socket.socket] = None
 
         self._latest: Optional[TelemetrySnapshot] = None
+        self._last_raw_pitch: float = float(pitch_offset_deg)
+        self._last_raw_roll: float = float(roll_offset_deg)
         self._packet_count: int = 0
         self._parse_errors: int = 0
         self._recent_timestamps: Deque[float] = deque(maxlen=60)
+
+    def set_level_offset(self, pitch_offset_deg: float, roll_offset_deg: float) -> None:
+        with self._lock:
+            self.pitch_offset_deg = float(pitch_offset_deg)
+            self.roll_offset_deg = float(roll_offset_deg)
+
+    def calibrate_level(self) -> Tuple[float, float]:
+        """Set current raw phone pitch/roll as flat-ground zero level."""
+        with self._lock:
+            self.pitch_offset_deg = self._last_raw_pitch
+            self.roll_offset_deg = self._last_raw_roll
+            return (self.pitch_offset_deg, self.roll_offset_deg)
 
     def start(self) -> None:
         """Bind the UDP socket and start the background receiver thread."""
@@ -354,10 +372,23 @@ class TelemetryClient:
             try:
                 raw_snap = parse_telemetry_packet(payload, sender, received_monotonic=now)
                 fused = self.heading_fuser.update(raw_snap.gps, raw_snap.imu)
+                with self._lock:
+                    self._last_raw_pitch = raw_snap.imu.pitch
+                    self._last_raw_roll = raw_snap.imu.roll
+                    p_off = self.pitch_offset_deg
+                    r_off = self.roll_offset_deg
+
+                cal_imu = ImuTelemetry(
+                    azimuth=raw_snap.imu.azimuth,
+                    pitch=normalize_angle_180(raw_snap.imu.pitch - p_off),
+                    roll=normalize_angle_180(raw_snap.imu.roll - r_off),
+                    accel=raw_snap.imu.accel,
+                    gyro=raw_snap.imu.gyro,
+                )
                 snapshot = TelemetrySnapshot(
                     ts=raw_snap.ts,
                     gps=raw_snap.gps,
-                    imu=raw_snap.imu,
+                    imu=cal_imu,
                     device=raw_snap.device,
                     received_monotonic=raw_snap.received_monotonic,
                     sender=raw_snap.sender,

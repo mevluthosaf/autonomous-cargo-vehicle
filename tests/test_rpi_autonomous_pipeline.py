@@ -166,6 +166,91 @@ class TestTelemetryReceiver(unittest.TestCase):
         self.assertAlmostEqual(snap.fused_heading_deg, 45.0, places=1)
         self.assertEqual(client.get_stats()["packets_received"], 1)
 
+    def test_tilted_phone_pitch_roll_offset_prevents_false_tilt_failsafe(self):
+        # Phone mounted tilted at -15.0° pitch, -0.1° roll on flat ground.
+        # Simulate a -15° real downhill ramp -> raw pitch = -30.0° (exceeds 28° without offset!)
+        msg_ramp = json.dumps({
+            "ts": 2001,
+            "gps": {"lat": 38.01, "lon": 32.51, "has_fix": True, "accuracy_m": 3.0},
+            "imu": {"azimuth": 90.0, "pitch": -30.0, "roll": -0.1},
+            "device": {"battery_pct": 85, "temp_c": 32.0, "charging": True},
+        }).encode("utf-8")
+        # Simulate a dangerous -31° real slope -> raw pitch = -46.0°
+        msg_danger = json.dumps({
+            "ts": 2002,
+            "gps": {"lat": 38.01, "lon": 32.51, "has_fix": True, "accuracy_m": 3.0},
+            "imu": {"azimuth": 90.0, "pitch": -46.0, "roll": -0.1},
+            "device": {"battery_pct": 85, "temp_c": 32.0, "charging": True},
+        }).encode("utf-8")
+
+        class FakeUdpSocket:
+            def __init__(self, packets):
+                self._packets = list(packets)
+
+            def recvfrom(self, _bufsize):
+                if self._packets:
+                    return (self._packets.pop(0), ("192.168.42.129", 51234))
+                raise socket.timeout()
+
+            def close(self):
+                pass
+
+        import threading
+        client = TelemetryClient(host="127.0.0.1", port=5005, pitch_offset_deg=-15.0, roll_offset_deg=-0.1)
+        client._sock = FakeUdpSocket([msg_ramp])
+        client._stop_event.clear()
+        t = threading.Thread(target=client._receive_loop, daemon=True)
+        t.start()
+        time.sleep(0.06)
+        client._stop_event.set()
+        t.join(timeout=1.0)
+
+        snap_ramp = client.get_latest()
+        self.assertIsNotNone(snap_ramp)
+        self.assertAlmostEqual(snap_ramp.imu.pitch, -15.0, places=1)
+        self.assertAlmostEqual(snap_ramp.imu.roll, 0.0, places=1)
+
+        # Arbiter MUST NOT false-trigger on -15° true slope
+        arb = HybridDecisionArbiter()
+        d_ok = arb.decide(
+            ArbiterInput(
+                now=10.0, road_detected=True, vision_error_px=0, vision_left_pwm=120, vision_right_pwm=120,
+                yolo_emergency_stop=False, yolo_active_sign=None, yolo_speed_multiplier=1.0,
+                mission_status=DeliveryStatus.IN_TRANSIT, admin_estop=False, free_drive=True,
+                require_sensor=True, sensor=snap_ramp, sensor_stale=False,
+                guidance=NavigationGuidance(has_active_route=False),
+            )
+        )
+        self.assertGreater(d_ok.left_pwm, 0)
+
+        # Now feed dangerous -46° raw (-31° true) -> MUST trigger tilt failsafe
+        client._sock = FakeUdpSocket([msg_danger])
+        client._stop_event.clear()
+        t2 = threading.Thread(target=client._receive_loop, daemon=True)
+        t2.start()
+        time.sleep(0.06)
+        client._stop_event.set()
+        t2.join(timeout=1.0)
+
+        snap_danger = client.get_latest()
+        self.assertAlmostEqual(snap_danger.imu.pitch, -31.0, places=1)
+        d_stop = arb.decide(
+            ArbiterInput(
+                now=11.0, road_detected=True, vision_error_px=0, vision_left_pwm=120, vision_right_pwm=120,
+                yolo_emergency_stop=False, yolo_active_sign=None, yolo_speed_multiplier=1.0,
+                mission_status=DeliveryStatus.IN_TRANSIT, admin_estop=False, free_drive=True,
+                require_sensor=True, sensor=snap_danger, sensor_stale=False,
+                guidance=NavigationGuidance(has_active_route=False),
+            )
+        )
+        self.assertEqual((d_stop.left_pwm, d_stop.right_pwm), (0, 0))
+        self.assertIn("EGIM", d_stop.action_status)
+
+        # calibrate_level captures latest raw pitch/roll
+        new_p, new_r = client.calibrate_level()
+        self.assertAlmostEqual(new_p, -46.0, places=1)
+        self.assertAlmostEqual(new_r, -0.1, places=1)
+
 
 class TestMissionNavigator(unittest.TestCase):
     def setUp(self):

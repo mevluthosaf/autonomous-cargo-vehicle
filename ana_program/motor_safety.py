@@ -38,6 +38,8 @@ class MotorConfig:
     swap_left_right: bool = False
     max_pwm: int = HARD_MAX_PWM
     gamepad_profile: str = "standard"
+    pitch_offset_deg: float = 0.0
+    roll_offset_deg: float = 0.0
 
     def __post_init__(self) -> None:
         self.invert_left = bool(self.invert_left)
@@ -48,6 +50,8 @@ class MotorConfig:
             self.gamepad_profile = "standard"
         else:
             self.gamepad_profile = self.gamepad_profile.strip()
+        self.pitch_offset_deg = max(-60.0, min(60.0, float(self.pitch_offset_deg)))
+        self.roll_offset_deg = max(-60.0, min(60.0, float(self.roll_offset_deg)))
 
 
 def load_motor_config(path: str = DEFAULT_CONFIG_PATH) -> MotorConfig:
@@ -65,6 +69,8 @@ def load_motor_config(path: str = DEFAULT_CONFIG_PATH) -> MotorConfig:
             swap_left_right=bool(raw.get("swap_left_right", False)),
             max_pwm=int(raw.get("max_pwm", HARD_MAX_PWM)),
             gamepad_profile=str(raw.get("gamepad_profile", "standard")),
+            pitch_offset_deg=float(raw.get("pitch_offset_deg", 0.0)),
+            roll_offset_deg=float(raw.get("roll_offset_deg", 0.0)),
         )
     except Exception:
         return MotorConfig()
@@ -78,6 +84,8 @@ def save_motor_config(config: MotorConfig, path: str = DEFAULT_CONFIG_PATH) -> N
         swap_left_right=config.swap_left_right,
         max_pwm=config.max_pwm,
         gamepad_profile=config.gamepad_profile,
+        pitch_offset_deg=config.pitch_offset_deg,
+        roll_offset_deg=config.roll_offset_deg,
     )
     parent = os.path.dirname(os.path.abspath(path))
     if parent:

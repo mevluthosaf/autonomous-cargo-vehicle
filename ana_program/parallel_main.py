@@ -86,6 +86,7 @@ from motor_safety import (
     detect_arduino_port,
     format_motor_packet,
     load_motor_config,
+    save_motor_config,
 )
 from gamepad_controller import ControlMode, GAMEPAD_PROFILES, GamepadController
 from display_ui import Dashboard5Inch, DisplayMode, DualDisplayManager
@@ -777,6 +778,8 @@ def main():
     parser.add_argument("--serial-port", type=str, default="/dev/ttyUSB0", help="Arduino seri portu")
     parser.add_argument("--udp-port", type=int, default=5005, help="Araç üstü sensör telefonu UDP portu (varsayılan: 5005)")
     parser.add_argument("--heading-offset", type=float, default=0.0, help="Telefon montaj pusula sapma açısı (derece)")
+    parser.add_argument("--pitch-offset", type=float, default=None, help="Telefon eğim (pitch) montaj ofseti (boş ise motor_config.json)")
+    parser.add_argument("--roll-offset", type=float, default=None, help="Telefon yatış (roll) montaj ofseti (boş ise motor_config.json)")
     parser.add_argument("--mqtt-host", type=str, default="broker.emqx.io", help="Kampüs/Bulut MQTT broker adresi")
     parser.add_argument("--mqtt-port", type=int, default=1883, help="MQTT broker portu (1883 TCP / 8883 TLS)")
     parser.add_argument("--mqtt-tls", action="store_true", help="MQTT bağlantısında TLS/SSL kullan")
@@ -837,15 +840,22 @@ def main():
     navigator = MissionNavigator(campus_map=campus_map)
     print(f"[+] Kampüs haritası yüklendi: {len(campus_map.stations)} durak, {len(campus_map.routes)} rota.")
 
-    # Araç Üstü Sensör Telefonu UDP Alıcısı
+    # Araç Üstü Sensör Telefonu UDP Alıcısı (eğimli telefon montaj ofseti dahil)
+    pitch_off = motor_cfg.pitch_offset_deg if args.pitch_offset is None else float(args.pitch_offset)
+    roll_off = motor_cfg.roll_offset_deg if args.roll_offset is None else float(args.roll_offset)
     telemetry_client = TelemetryClient(
         host="0.0.0.0",
         port=args.udp_port,
         heading_offset_deg=args.heading_offset,
+        pitch_offset_deg=pitch_off,
+        roll_offset_deg=roll_off,
     )
     try:
         telemetry_client.start()
-        print(f"[+] Sensör UDP alıcısı dinliyor (0.0.0.0:{args.udp_port}, offset={args.heading_offset:+.1f}°).")
+        print(
+            f"[+] Sensör UDP alıcısı dinliyor (0.0.0.0:{args.udp_port}, "
+            f"hdg_off={args.heading_offset:+.1f}°, pitch_off={pitch_off:+.1f}°, roll_off={roll_off:+.1f}°)."
+        )
     except OSError as exc:
         print(f"[-] Sensör UDP soketi başlatılamadı (port {args.udp_port}): {exc}")
 
@@ -1227,6 +1237,12 @@ def main():
                     break
                 elif key == ord('m') or key == ord(' '):
                     display_manager.toggle_mode(source="klavye")
+                elif key == ord('l'):
+                    new_p, new_r = telemetry_client.calibrate_level()
+                    motor_cfg.pitch_offset_deg = round(new_p, 2)
+                    motor_cfg.roll_offset_deg = round(new_r, 2)
+                    save_motor_config(motor_cfg)
+                    print(f"[*] Telefon eğimi sıfırlandı ve kaydedildi: pitch_off={new_p:+.1f}°, roll_off={new_r:+.1f}°")
                 elif key == ord('c') and guidance.has_active_route:
                     new_off = telemetry_client.heading_fuser.calibrate_to_true_heading(guidance.target_bearing_deg)
                     print(f"[*] Pusula hedef rota yönüne ({guidance.target_bearing_deg:.1f}°) kalibre edildi. Offset: {new_off:+.1f}°")
