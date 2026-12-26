@@ -21,6 +21,52 @@ import warnings
 warnings.filterwarnings("ignore")
 os.environ["OPENCV_LOG_LEVEL"] = "FATAL"
 
+
+def _configure_local_display_env():
+    """
+    Raspberry Pi Connect veya SSH terminalinden başlatıldığında GUI'nin bağlı
+    DSI / HDMI ekranda otomatik açılması için DISPLAY / Wayland değişkenlerini ayarlar.
+    """
+    if not sys.platform.startswith("linux") or "--no-gui" in sys.argv:
+        return
+
+    import glob
+
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR", "")
+    if not runtime_dir:
+        candidate_runtime = f"/run/user/{os.getuid()}"
+        if os.path.isdir(candidate_runtime):
+            os.environ["XDG_RUNTIME_DIR"] = candidate_runtime
+            runtime_dir = candidate_runtime
+
+    if not os.environ.get("DISPLAY"):
+        x_sockets = sorted(glob.glob("/tmp/.X11-unix/X*"))
+        if x_sockets:
+            preferred = "/tmp/.X11-unix/X0"
+            chosen = preferred if preferred in x_sockets else x_sockets[0]
+            disp_num = os.path.basename(chosen)[1:]
+            os.environ["DISPLAY"] = f":{disp_num}"
+            xauth = os.path.expanduser("~/.Xauthority")
+            if not os.environ.get("XAUTHORITY") and os.path.exists(xauth):
+                os.environ["XAUTHORITY"] = xauth
+            if not os.environ.get("QT_QPA_PLATFORM"):
+                os.environ["QT_QPA_PLATFORM"] = "xcb"
+            print(f"[+] Yerel ekran otomatik baglandi: DISPLAY=:{disp_num} (xcb)")
+            return
+
+    if not os.environ.get("WAYLAND_DISPLAY") and runtime_dir:
+        wl_sockets = sorted(glob.glob(os.path.join(runtime_dir, "wayland-*")))
+        wl_sockets = [p for p in wl_sockets if not p.endswith(".lock")]
+        if wl_sockets:
+            wl_name = os.path.basename(wl_sockets[0])
+            os.environ["WAYLAND_DISPLAY"] = wl_name
+            if not os.environ.get("QT_QPA_PLATFORM"):
+                os.environ["QT_QPA_PLATFORM"] = "wayland"
+            print(f"[+] Yerel Wayland ekran otomatik baglandi: WAYLAND_DISPLAY={wl_name}")
+
+
+_configure_local_display_env()
+
 import cv2
 import numpy as np
 import serial
