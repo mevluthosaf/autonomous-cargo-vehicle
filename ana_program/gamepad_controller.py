@@ -34,14 +34,14 @@ JS_EVENT_AXIS = 0x02
 JS_EVENT_INIT = 0x80
 JS_EVENT_SIZE = 8  # struct js_event { __u32 time; __s16 value; __u8 type; __u8 number; }
 
-# Manual speed tier caps & proportional ratios (strictly <= HARD_MAX_PWM = 175)
-SPEED_TIER_SLOW = 95
-SPEED_TIER_NORMAL = 140
+# Manual speed tier caps & proportional ratios (strictly <= HARD_MAX_PWM = 215)
+SPEED_TIER_SLOW = 117
+SPEED_TIER_NORMAL = 172
 SPEED_TIER_FAST = HARD_MAX_PWM
 
 MIN_ADJUSTABLE_MAX_PWM = 75
 DPAD_PWM_STEP = 10
-SLOW_TIER_RATIO = SPEED_TIER_SLOW / float(HARD_MAX_PWM)      # ~0.543
+SLOW_TIER_RATIO = SPEED_TIER_SLOW / float(HARD_MAX_PWM)      # ~0.544
 NORMAL_TIER_RATIO = SPEED_TIER_NORMAL / float(HARD_MAX_PWM)  # 0.800
 FAST_TIER_RATIO = 1.0                                        # 1.000
 

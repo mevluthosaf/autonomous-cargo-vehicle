@@ -649,47 +649,49 @@ class TestGamepadController(unittest.TestCase):
         self.assertEqual(self.pad.get_snapshot().mode, ControlMode.ESTOP)
 
     def test_dpad_adjusts_max_pwm_and_scales_slow_normal_fast_proportionally(self):
-        # Start at default HARD_MAX_PWM = 175
+        from gamepad_controller import SLOW_TIER_RATIO, NORMAL_TIER_RATIO
+
+        # Start at default HARD_MAX_PWM (215)
         self.assertEqual(self.pad.get_snapshot().current_max_pwm, HARD_MAX_PWM)
 
-        # D-Pad UP at ceiling must stay <= HARD_MAX_PWM (never full power!)
+        # D-Pad UP at ceiling must stay <= HARD_MAX_PWM (never full 255 power!)
         self.pad.handle_axis_event(7, -1.0)
         self.pad.handle_axis_event(7, 0.0)
         self.assertEqual(self.pad.get_snapshot().current_max_pwm, HARD_MAX_PWM)
 
-        # Press D-Pad DOWN 5 times -> 175 - 50 = 125
+        # Press D-Pad DOWN 5 times -> HARD_MAX_PWM - 50
+        expected_max = HARD_MAX_PWM - 50
         for _ in range(5):
             self.pad.handle_axis_event(7, 1.0)
             self.pad.handle_axis_event(7, 0.0)
-        self.assertEqual(self.pad.get_snapshot().current_max_pwm, 125)
+        self.assertEqual(self.pad.get_snapshot().current_max_pwm, expected_max)
 
         # Verify RT full throttle scales proportionally in SLOW (LB), NORMAL, and FAST (RB)
         self.pad.handle_axis_event(5, 1.0)  # RT full
         self.pad.handle_axis_event(0, 0.0)
 
-        # NORMAL = round(125 * 140/175) = 100
-        self.assertEqual(self.pad.get_snapshot().manual_left_pwm, 100)
+        self.assertEqual(self.pad.get_snapshot().manual_left_pwm, int(round(expected_max * NORMAL_TIER_RATIO)))
 
-        # SLOW (LB) = round(125 * 95/175) = 68
+        # SLOW (LB)
         self.pad.handle_button_event(4, True)
         slow_pwm = self.pad.get_snapshot().manual_left_pwm
-        self.assertEqual(slow_pwm, 68)
+        self.assertEqual(slow_pwm, int(round(expected_max * SLOW_TIER_RATIO)))
         self.pad.handle_button_event(4, False)
 
-        # FAST (RB) = 125
+        # FAST (RB)
         self.pad.handle_button_event(5, True)
         fast_pwm = self.pad.get_snapshot().manual_left_pwm
-        self.assertEqual(fast_pwm, 125)
+        self.assertEqual(fast_pwm, expected_max)
         self.pad.handle_button_event(5, False)
 
-        # Check ratio consistency: slow/fast matches baseline 95/175
-        self.assertAlmostEqual(slow_pwm / float(fast_pwm), 95.0 / 175.0, places=2)
+        # Check ratio consistency: slow/fast matches baseline SLOW_TIER_RATIO
+        self.assertAlmostEqual(slow_pwm / float(fast_pwm), SLOW_TIER_RATIO, places=2)
 
-        # Press D-Pad UP 2 times -> 125 + 20 = 145
+        # Press D-Pad UP 2 times -> expected_max + 20
         for _ in range(2):
             self.pad.handle_axis_event(7, -1.0)
             self.pad.handle_axis_event(7, 0.0)
-        self.assertEqual(self.pad.get_snapshot().current_max_pwm, 145)
+        self.assertEqual(self.pad.get_snapshot().current_max_pwm, expected_max + 20)
 
 
 class TestDualDisplayUI(unittest.TestCase):

@@ -30,9 +30,9 @@ byte obstacleClearCount = 0;
 bool manualMode = false; // 'M' = Manuel (sensor durdurmaz), 'A' = Otonom (sensor aktif)
 
 // --- 12V MOTOR GUVENLIK SINIRLARI ---
-// Donanimsal/yazilimsal mutlak ust sinir (~%68.6 duty cycle).
-// Hicbir seri komut motorlari bu degerin ustunde suremez.
-const int MAX_SAFE_PWM = 175;
+// Donanimsal/yazilimsal guvenli sistem ust siniri (~%84.3 duty cycle).
+// Hicbir seri komut motorlari bu degerin ustunde (tam 255 gucte) suremez.
+const int MAX_SAFE_PWM = 215;
 const unsigned long RAMP_INTERVAL_MS = 20;
 const int PWM_RAMP_STEP = 25; // 0 -> 175 yumusak hizlanma (~140 ms)
 
@@ -72,7 +72,7 @@ void setup() {
 
   // Seri iletisimi baslat (Python ile 9600 baud)
   Serial.begin(9600);
-  Serial.println("Otonom Kargo Araci 12V Guvenli PID + HC-SR04 Hazir (MAX_PWM=175).");
+  Serial.println("Otonom Kargo Araci 12V Guvenli PID + HC-SR04 Hazir (MAX_PWM=215).");
   lastCommandTime = millis();
   lastRampTime = millis();
   lastSensorTime = millis();
