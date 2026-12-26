@@ -960,6 +960,7 @@ def main():
     print("=" * 65)
     print(">>> RASPBERRY PI 5 - HIBRIT OTONOM SURUS & CIFT MODLU EKRAN <<<")
     print(">>> Arayüz değiştirme: Ekrana DOKUN | Gamepad Back/R3 | 'm' / Space <<<")
+    print(">>> Sensör senkron (eğim + pusula): Gamepad L3 | 'l' <<<")
     print(">>> Kapatmak için 'q', Pusula kalibrasyonu için 'c' <<<")
     print("=" * 65)
 
@@ -980,6 +981,34 @@ def main():
     last_mqtt_mission_ts = 0.0
     last_mission_status = ""
     prev_control_mode = ""
+    last_sensor_sync_count = 0
+    sensor_sync_banner_text = ""
+    sensor_sync_banner_until = 0.0
+
+    def _perform_sensor_sync(source_label: str, cur_snap, cur_stale: bool, cur_guidance) -> None:
+        nonlocal sensor_sync_banner_text, sensor_sync_banner_until
+        if cur_snap is None or cur_stale:
+            sensor_sync_banner_text = "SENSOR YOK (UDP 5005)"
+            sensor_sync_banner_until = time.time() + 2.5
+            print(f"[!] Sensör senkron yapılamadı ({source_label}): telefon UDP verisi yok (port {args.udp_port}).")
+            return
+
+        new_p, new_r = telemetry_client.calibrate_level()
+        motor_cfg.pitch_offset_deg = round(new_p, 2)
+        motor_cfg.roll_offset_deg = round(new_r, 2)
+        save_motor_config(motor_cfg)
+
+        hdg_msg = ""
+        if cur_guidance.has_active_route:
+            new_hdg_off = telemetry_client.heading_fuser.calibrate_to_true_heading(cur_guidance.target_bearing_deg)
+            hdg_msg = f", hdg_off={new_hdg_off:+.1f}°"
+
+        sensor_sync_banner_text = "SENSOR SENKRON OK"
+        sensor_sync_banner_until = time.time() + 2.5
+        print(
+            f"[+] Sensör senkron tamamlandı ({source_label}): "
+            f"pitch_off={new_p:+.1f}°, roll_off={new_r:+.1f}°{hdg_msg} (kaydedildi)"
+        )
 
     try:
         while shared_state.running:
@@ -1054,6 +1083,11 @@ def main():
                 )
             else:
                 guidance = navigator.guidance
+
+            # 2b. Gamepad L3 Sensör Senkron Tetiklemesi (eğim sıfırlama + aktif rotada pusula hizalama)
+            if pad_snap is not None and pad_snap.sensor_sync_count > last_sensor_sync_count:
+                last_sensor_sync_count = pad_snap.sensor_sync_count
+                _perform_sensor_sync("gamepad L3", sensor_snap, sensor_stale, guidance)
 
             mission_status = navigator.get_status()
 
@@ -1204,6 +1238,7 @@ def main():
             )
 
             # 6. Arayüz Çizimi ve Gösterimi (KOKPİT <-> CARS GÖZLER)
+            display_status = sensor_sync_banner_text if now < sensor_sync_banner_until else action_status
             if args.gui:
                 dash_img = display_manager.render(
                     frame=frame,
@@ -1215,7 +1250,7 @@ def main():
                     right_pwm=final_right,
                     u_fps=u_fps,
                     y_fps=y_fps,
-                    action_status=action_status,
+                    action_status=display_status,
                     emergency_stop=(yolo_emergency or effective_estop),
                     telemetry=rpi_telemetry,
                     last_sign=last_sign,
@@ -1238,11 +1273,7 @@ def main():
                 elif key == ord('m') or key == ord(' '):
                     display_manager.toggle_mode(source="klavye")
                 elif key == ord('l'):
-                    new_p, new_r = telemetry_client.calibrate_level()
-                    motor_cfg.pitch_offset_deg = round(new_p, 2)
-                    motor_cfg.roll_offset_deg = round(new_r, 2)
-                    save_motor_config(motor_cfg)
-                    print(f"[*] Telefon eğimi sıfırlandı ve kaydedildi: pitch_off={new_p:+.1f}°, roll_off={new_r:+.1f}°")
+                    _perform_sensor_sync("klavye 'l'", sensor_snap, sensor_stale, guidance)
                 elif key == ord('c') and guidance.has_active_route:
                     new_off = telemetry_client.heading_fuser.calibrate_to_true_heading(guidance.target_bearing_deg)
                     print(f"[*] Pusula hedef rota yönüne ({guidance.target_bearing_deg:.1f}°) kalibre edildi. Offset: {new_off:+.1f}°")

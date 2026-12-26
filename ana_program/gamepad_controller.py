@@ -65,6 +65,7 @@ class GamepadProfile:
     btn_fast: int
     btn_toggle_ui: Optional[int] = None
     btn_toggle_ui_alt: Optional[int] = None
+    btn_sync_sensor: Optional[int] = None
 
 
 GAMEPAD_PROFILES: Dict[str, GamepadProfile] = {
@@ -88,6 +89,7 @@ GAMEPAD_PROFILES: Dict[str, GamepadProfile] = {
         btn_fast=5,            # RB -> Hizli manuel mod (<= 175 PWM)
         btn_toggle_ui=6,       # Back/View -> Ekran modu degistir (Kokpit <-> Gozler)
         btn_toggle_ui_alt=10,  # R3 (Sag analog tik) -> Ekran modu degistir
+        btn_sync_sensor=9,     # L3 (Sol analog tik) -> Sensor senkron & kalibrasyon
     ),
     # PS4 / PS5 DualShock / DualSense on Linux js0
     # R2 (Axis 5) = Ileri, L2 (Axis 2) = Geri, Sol Analog X (Axis 0) = Direksiyon
@@ -109,6 +111,7 @@ GAMEPAD_PROFILES: Dict[str, GamepadProfile] = {
         btn_fast=5,            # R1 -> Hizli manuel mod
         btn_toggle_ui=8,       # Share -> Ekran modu degistir (Kokpit <-> Gozler)
         btn_toggle_ui_alt=12,  # R3 -> Ekran modu degistir
+        btn_sync_sensor=11,    # L3 -> Sensor senkron & kalibrasyon
     ),
     # Generic USB / Logitech DInput mode (R2/L2 dijital tus)
     "generic": GamepadProfile(
@@ -129,6 +132,7 @@ GAMEPAD_PROFILES: Dict[str, GamepadProfile] = {
         btn_fast=5,
         btn_toggle_ui=8,       # Select -> Ekran modu degistir
         btn_toggle_ui_alt=11,  # R3 -> Ekran modu degistir
+        btn_sync_sensor=10,    # L3 -> Sensor senkron & kalibrasyon
     ),
 }
 
@@ -146,6 +150,7 @@ class GamepadSnapshot:
     last_event_text: str
     device_path: str
     ui_toggle_count: int = 0
+    sensor_sync_count: int = 0
 
 
 def _shape_axis(value: float, deadzone: float = 0.15) -> float:
@@ -232,6 +237,7 @@ class GamepadController:
         self._buttons: Dict[int, bool] = {}
         self._trigger_armed: set = set()
         self._ui_toggle_count: int = 0
+        self._sensor_sync_count: int = 0
 
     def start(self) -> None:
         with self._lock:
@@ -318,6 +324,7 @@ class GamepadController:
                 last_event_text=self._last_event_text,
                 device_path=self.device_path,
                 ui_toggle_count=self._ui_toggle_count,
+                sensor_sync_count=self._sensor_sync_count,
             )
 
     def handle_axis_event(self, axis_idx: int, norm_value: float, is_init: bool = False) -> None:
@@ -367,6 +374,12 @@ class GamepadController:
             ):
                 self._ui_toggle_count += 1
                 self._last_event_text = "EKRAN MODU DEGISTIRILDI"
+                return
+
+            # 1c. Sensor sync / level & compass calibration works in ALL modes
+            if p.btn_sync_sensor is not None and btn_idx == p.btn_sync_sensor:
+                self._sensor_sync_count += 1
+                self._last_event_text = "SENSOR SENKRON ISTENDI (L3)"
                 return
 
             # 2. Safe E-Stop reset -> ONLY enters MANUAL when sticks are centered

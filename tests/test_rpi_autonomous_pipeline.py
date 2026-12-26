@@ -630,6 +630,24 @@ class TestGamepadController(unittest.TestCase):
         self.assertEqual(self.pad.get_snapshot().ui_toggle_count, 3)
         self.assertEqual(self.pad.get_snapshot().mode, ControlMode.ESTOP)
 
+    def test_sensor_sync_button_works_in_all_modes_and_ignores_init(self):
+        self.pad.handle_button_event(9, True, is_init=True)
+        self.assertEqual(self.pad.get_snapshot().sensor_sync_count, 0)
+        self.pad.handle_button_event(9, False)
+
+        # MANUAL: L3 (BTN 9)
+        self.pad.handle_button_event(9, True)
+        self.pad.handle_button_event(9, False)
+        self.assertEqual(self.pad.get_snapshot().sensor_sync_count, 1)
+
+        # ESTOP: L3 still triggers sensor sync without clearing E-Stop
+        self.pad.handle_button_event(1, True)
+        self.pad.handle_button_event(1, False)
+        self.pad.handle_button_event(9, True)
+        self.pad.handle_button_event(9, False)
+        self.assertEqual(self.pad.get_snapshot().sensor_sync_count, 2)
+        self.assertEqual(self.pad.get_snapshot().mode, ControlMode.ESTOP)
+
 
 class TestDualDisplayUI(unittest.TestCase):
     def _sample_telemetry(self):
