@@ -199,10 +199,30 @@ class CameraThread(threading.Thread):
             cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
 
         if cap is None or not cap.isOpened():
-            print(f"[-] Kamera / Video açılamadı (src={self.src})!")
-            with self.shared_state.lock:
-                self.shared_state.running = False
-            return
+            print(f"[-] Kamera / Video açılamadı (src={self.src})! Manuel (Gamepad) sürüş devam ediyor, kamera bekleniyor...")
+            # Kameranın bağlı olmaması manuel sürüşü kapatmasın; arka planda yeniden dene
+            while self.shared_state.running:
+                time.sleep(2.0)
+                if isinstance(self.src, str) and os.path.exists(self.src):
+                    cap = cv2.VideoCapture(self.src)
+                    is_file = True
+                else:
+                    try:
+                        cam_id = int(self.src)
+                    except ValueError:
+                        cam_id = 0
+                    cap = cv2.VideoCapture(cam_id, cv2.CAP_V4L2)
+                    if not cap.isOpened():
+                        cap = cv2.VideoCapture(cam_id)
+                if cap is not None and cap.isOpened():
+                    if not is_file:
+                        cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
+                        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
+                        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+                    break
+            if not self.shared_state.running or cap is None or not cap.isOpened():
+                print("[*] Kamera iş parçacığı sonlandı.")
+                return
 
         print("[+] Kamera akışı aktif.")
         while self.shared_state.running:
