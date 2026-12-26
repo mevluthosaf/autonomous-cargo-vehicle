@@ -1,0 +1,544 @@
+"""
+Always-connected Gamepad Controller & Safety Mode State Machine.
+
+Supports:
+  - Native Linux `/dev/input/js0` joystick API (zero extra dependencies on RPi 5)
+  - Optional `pygame` fallback on macOS/Windows/desktop if installed
+  - Hot-plug reconnection + disconnect failsafe (latched E-Stop)
+  - Safe mode transitions: MANUAL <-> AUTONOMOUS, latched ESTOP
+  - Strict power ceiling enforced via `motor_safety.HARD_MAX_PWM` (175/255)
+"""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+import os
+import select
+import struct
+import sys
+import threading
+import time
+from typing import Dict, Optional, Tuple
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
+
+from motor_safety import DEFAULT_MIN_SPEED, HARD_MAX_PWM
+
+
+# Linux joystick event constants (`linux/joystick.h`)
+JS_EVENT_BUTTON = 0x01
+JS_EVENT_AXIS = 0x02
+JS_EVENT_INIT = 0x80
+JS_EVENT_SIZE = 8  # struct js_event { __u32 time; __s16 value; __u8 type; __u8 number; }
+
+# Manual speed tier caps (strictly <= HARD_MAX_PWM = 175)
+SPEED_TIER_SLOW = 95
+SPEED_TIER_NORMAL = 140
+SPEED_TIER_FAST = HARD_MAX_PWM
+
+
+class ControlMode:
+    MANUAL = "MANUAL"
+    AUTONOMOUS = "AUTONOMOUS"
+    ESTOP = "ESTOP"
+
+
+@dataclass(frozen=True)
+class GamepadProfile:
+    name: str
+    axis_throttle: int
+    axis_steer_primary: int
+    axis_steer_secondary: Optional[int]
+    axis_dpad_x: Optional[int]
+    axis_dpad_y: Optional[int]
+    btn_stop_auto: int
+    btn_estop: int
+    btn_clear_estop: int
+    btn_toggle_auto: int
+    btn_toggle_auto_alt: Optional[int]
+    btn_slow: int
+    btn_fast: int
+
+
+GAMEPAD_PROFILES: Dict[str, GamepadProfile] = {
+    # Xbox / Logitech F310 & F710 (XInput mode) on Linux js0
+    "standard": GamepadProfile(
+        name="standard",
+        axis_throttle=1,
+        axis_steer_primary=0,
+        axis_steer_secondary=3,
+        axis_dpad_x=6,
+        axis_dpad_y=7,
+        btn_stop_auto=0,       # A
+        btn_estop=1,           # B (Emergency Stop)
+        btn_clear_estop=2,     # X (Safe E-Stop Reset)
+        btn_toggle_auto=3,     # Y (Toggle Autonomous)
+        btn_toggle_auto_alt=7, # Start (Toggle Autonomous)
+        btn_slow=4,            # LB
+        btn_fast=5,            # RB
+    ),
+    # PS4 / PS5 DualShock / DualSense on Linux js0
+    "playstation": GamepadProfile(
+        name="playstation",
+        axis_throttle=1,
+        axis_steer_primary=0,
+        axis_steer_secondary=3,
+        axis_dpad_x=6,
+        axis_dpad_y=7,
+        btn_stop_auto=0,       # Cross
+        btn_estop=1,           # Circle (Emergency Stop)
+        btn_clear_estop=3,     # Square (Safe E-Stop Reset)
+        btn_toggle_auto=2,     # Triangle (Toggle Autonomous)
+        btn_toggle_auto_alt=9, # Options (Toggle Autonomous)
+        btn_slow=4,            # L1
+        btn_fast=5,            # R1
+    ),
+    # Generic USB / Logitech DInput mode
+    "generic": GamepadProfile(
+        name="generic",
+        axis_throttle=1,
+        axis_steer_primary=0,
+        axis_steer_secondary=2,
+        axis_dpad_x=4,
+        axis_dpad_y=5,
+        btn_stop_auto=1,
+        btn_estop=2,
+        btn_clear_estop=0,
+        btn_toggle_auto=3,
+        btn_toggle_auto_alt=9,
+        btn_slow=4,
+        btn_fast=5,
+    ),
+}
+
+
+@dataclass(frozen=True)
+class GamepadSnapshot:
+    connected: bool
+    mode: str
+    estop_reason: str
+    manual_left_pwm: int
+    manual_right_pwm: int
+    speed_tier: str
+    throttle: float
+    steering: float
+    last_event_text: str
+    device_path: str
+
+
+def _shape_axis(value: float, deadzone: float = 0.15) -> float:
+    """Apply deadzone, linear rescale, and smooth exponential response curve."""
+    v = max(-1.0, min(1.0, float(value)))
+    mag = abs(v)
+    if mag <= deadzone:
+        return 0.0
+    rescaled = (mag - deadzone) / max(1e-6, 1.0 - deadzone)
+    shaped = 0.6 * rescaled + 0.4 * (rescaled ** 2)
+    return shaped if v >= 0.0 else -shaped
+
+
+def compute_manual_pwm(
+    throttle: float,
+    steering: float,
+    speed_cap: int = SPEED_TIER_NORMAL,
+    deadzone: float = 0.15,
+    min_move_pwm: int = DEFAULT_MIN_SPEED,
+    turn_gain: float = 0.75,
+) -> Tuple[int, int]:
+    """
+    Differential arcade mixing with deadzone shaping and strict power ceiling.
+    Positive throttle = forward, positive steering = turn right (left > right).
+    """
+    cap = max(min_move_pwm, min(int(speed_cap), HARD_MAX_PWM))
+    t = _shape_axis(throttle, deadzone=deadzone)
+    s = _shape_axis(steering, deadzone=deadzone)
+
+    if t == 0.0 and s == 0.0:
+        return (0, 0)
+
+    raw_l = t + s * turn_gain
+    raw_r = t - s * turn_gain
+    peak = max(abs(raw_l), abs(raw_r))
+    if peak > 1.0:
+        raw_l /= peak
+        raw_r /= peak
+
+    def _scale(val: float) -> int:
+        mag = abs(val)
+        if mag < 0.01:
+            return 0
+        pwm = int(round(min_move_pwm + mag * (cap - min_move_pwm)))
+        pwm = max(min_move_pwm, min(cap, pwm))
+        return pwm if val > 0.0 else -pwm
+
+    return (_scale(raw_l), _scale(raw_r))
+
+
+class GamepadController:
+    """Thread-safe always-connected gamepad reader and vehicle control arbiter."""
+
+    def __init__(
+        self,
+        device_path: str = "/dev/input/js0",
+        profile_name: str = "standard",
+        initial_mode: str = ControlMode.MANUAL,
+        max_pwm: int = HARD_MAX_PWM,
+        deadzone: float = 0.15,
+        debug_events: bool = False,
+    ) -> None:
+        self.device_path = device_path
+        self.profile = GAMEPAD_PROFILES.get(profile_name, GAMEPAD_PROFILES["standard"])
+        self.max_pwm = max(DEFAULT_MIN_SPEED, min(int(max_pwm), HARD_MAX_PWM))
+        self.deadzone = float(deadzone)
+        self.debug_events = debug_events
+
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+        self._connected = False
+        self._ever_connected = False
+        self._mode = (
+            initial_mode
+            if initial_mode in (ControlMode.MANUAL, ControlMode.AUTONOMOUS, ControlMode.ESTOP)
+            else ControlMode.MANUAL
+        )
+        self._estop_reason = "BASLANGIC E-STOP" if self._mode == ControlMode.ESTOP else ""
+        self._last_event_text = "Gamepad bekleniyor"
+
+        self._axes: Dict[int, float] = {}
+        self._buttons: Dict[int, bool] = {}
+
+    def start(self) -> None:
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stop_event.clear()
+            thread = threading.Thread(target=self._reader_loop, name="GamepadController", daemon=True)
+            self._thread = thread
+            thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        with self._lock:
+            thread = self._thread
+            self._thread = None
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=1.5)
+
+    def _effective_axes_locked(self) -> Tuple[float, float]:
+        p = self.profile
+        # Throttle: Linux joystick Y axis is -1 (up) .. +1 (down), so invert it
+        throttle = -self._axes.get(p.axis_throttle, 0.0)
+        if p.axis_dpad_y is not None and abs(throttle) <= self.deadzone:
+            dpad_y = self._axes.get(p.axis_dpad_y, 0.0)
+            if abs(dpad_y) > self.deadzone:
+                throttle = -dpad_y
+
+        steer = self._axes.get(p.axis_steer_primary, 0.0)
+        if p.axis_steer_secondary is not None and abs(steer) <= self.deadzone:
+            sec = self._axes.get(p.axis_steer_secondary, 0.0)
+            if abs(sec) > self.deadzone:
+                steer = sec
+        if p.axis_dpad_x is not None and abs(steer) <= self.deadzone:
+            dpad_x = self._axes.get(p.axis_dpad_x, 0.0)
+            if abs(dpad_x) > self.deadzone:
+                steer = dpad_x
+
+        return (max(-1.0, min(1.0, throttle)), max(-1.0, min(1.0, steer)))
+
+    def _speed_tier_locked(self) -> Tuple[str, int]:
+        p = self.profile
+        if self._buttons.get(p.btn_slow, False):
+            return ("YAVAS", min(SPEED_TIER_SLOW, self.max_pwm))
+        if self._buttons.get(p.btn_fast, False):
+            return ("HIZLI", min(SPEED_TIER_FAST, self.max_pwm))
+        return ("NORMAL", min(SPEED_TIER_NORMAL, self.max_pwm))
+
+    def get_snapshot(self) -> GamepadSnapshot:
+        with self._lock:
+            throttle, steering = self._effective_axes_locked()
+            tier_name, speed_cap = self._speed_tier_locked()
+
+            if self._connected and self._mode == ControlMode.MANUAL:
+                left_pwm, right_pwm = compute_manual_pwm(
+                    throttle=throttle,
+                    steering=steering,
+                    speed_cap=speed_cap,
+                    deadzone=self.deadzone,
+                )
+            else:
+                left_pwm, right_pwm = (0, 0)
+
+            return GamepadSnapshot(
+                connected=self._connected,
+                mode=self._mode,
+                estop_reason=self._estop_reason,
+                manual_left_pwm=left_pwm,
+                manual_right_pwm=right_pwm,
+                speed_tier=tier_name,
+                throttle=throttle,
+                steering=steering,
+                last_event_text=self._last_event_text,
+                device_path=self.device_path,
+            )
+
+    def handle_axis_event(self, axis_idx: int, norm_value: float, is_init: bool = False) -> None:
+        val = max(-1.0, min(1.0, float(norm_value)))
+        with self._lock:
+            self._axes[axis_idx] = val
+            if not is_init and self.debug_events and abs(val) > self.deadzone:
+                self._last_event_text = f"AXIS {axis_idx} = {val:+.2f}"
+
+    def handle_button_event(self, btn_idx: int, pressed: bool, is_init: bool = False) -> None:
+        p = self.profile
+        is_pressed = bool(pressed)
+        with self._lock:
+            prev = self._buttons.get(btn_idx, False)
+            self._buttons[btn_idx] = is_pressed
+
+            # Crucial: JS_EVENT_INIT only syncs initial state and NEVER triggers mode changes!
+            if is_init:
+                return
+
+            rising_edge = is_pressed and not prev
+            if not rising_edge:
+                return
+
+            if self.debug_events:
+                print(f"[GAMEPAD] BTN {btn_idx} BASILDI (mode={self._mode})")
+
+            # 1. Emergency stop ALWAYS has highest priority
+            if btn_idx == p.btn_estop:
+                self._mode = ControlMode.ESTOP
+                self._estop_reason = "GAMEPAD ACIL DUR"
+                self._last_event_text = "ACIL DURDURMA AKTIF (B)"
+                return
+
+            # 2. Safe E-Stop reset -> ONLY enters MANUAL when sticks are centered
+            if btn_idx == p.btn_clear_estop and self._mode == ControlMode.ESTOP:
+                throttle, steering = self._effective_axes_locked()
+                if abs(throttle) < self.deadzone and abs(steering) < self.deadzone:
+                    self._mode = ControlMode.MANUAL
+                    self._estop_reason = ""
+                    self._last_event_text = "E-STOP KALDIRILDI -> MANUEL"
+                else:
+                    self._last_event_text = "E-STOP KİLİTLİ: CUBUGU ORTALAYIN!"
+                return
+
+            # While latched in ESTOP, ignore all autonomous/drive toggles
+            if self._mode == ControlMode.ESTOP:
+                self._last_event_text = f"E-STOP KILITLI (Reset: BTN {p.btn_clear_estop})"
+                return
+
+            # 3. Stop autonomous -> Manual
+            if btn_idx == p.btn_stop_auto:
+                if self._mode == ControlMode.AUTONOMOUS:
+                    self._mode = ControlMode.MANUAL
+                    self._last_event_text = "OTONOM DURDURULDU -> MANUEL"
+                return
+
+            # 4. Toggle autonomous <-> manual
+            if btn_idx == p.btn_toggle_auto or (
+                p.btn_toggle_auto_alt is not None and btn_idx == p.btn_toggle_auto_alt
+            ):
+                if self._mode == ControlMode.AUTONOMOUS:
+                    self._mode = ControlMode.MANUAL
+                    self._last_event_text = "OTONOM DURDURULDU -> MANUEL"
+                else:
+                    self._mode = ControlMode.AUTONOMOUS
+                    self._last_event_text = "OTONOM SURUS BASLATILDI"
+
+    def handle_disconnect(self) -> None:
+        with self._lock:
+            was_connected = self._connected
+            self._connected = False
+            self._axes.clear()
+            self._buttons.clear()
+            if was_connected:
+                self._mode = ControlMode.ESTOP
+                self._estop_reason = "GAMEPAD BAGLANTISI KOPTU"
+                self._last_event_text = "GAMEPAD KOPTU -> ACIL DUR"
+
+    def trigger_estop(self, reason: str = "ACIL DURDURMA") -> None:
+        with self._lock:
+            self._mode = ControlMode.ESTOP
+            self._estop_reason = reason
+            self._last_event_text = f"E-STOP: {reason}"
+
+    def clear_estop(self, force: bool = False) -> Tuple[bool, str]:
+        with self._lock:
+            if self._mode != ControlMode.ESTOP:
+                return True, "E-Stop zaten aktif degil."
+            if not force:
+                throttle, steering = self._effective_axes_locked()
+                if abs(throttle) >= self.deadzone or abs(steering) >= self.deadzone:
+                    return False, "Cubuklari merkeze alin ve tekrar deneyin."
+            self._mode = ControlMode.MANUAL
+            self._estop_reason = ""
+            self._last_event_text = "E-STOP KALDIRILDI -> MANUEL"
+            return True, "E-Stop kaldirildi. Arac MANUEL modda."
+
+    def set_mode(self, mode: str) -> None:
+        if mode not in (ControlMode.MANUAL, ControlMode.AUTONOMOUS, ControlMode.ESTOP):
+            return
+        with self._lock:
+            self._mode = mode
+            if mode == ControlMode.ESTOP and not self._estop_reason:
+                self._estop_reason = "YAZILIMSAL E-STOP"
+            elif mode != ControlMode.ESTOP:
+                self._estop_reason = ""
+            self._last_event_text = f"MOD: {mode}"
+
+    def _set_connected(self, connected: bool) -> None:
+        with self._lock:
+            self._connected = connected
+            if connected:
+                self._ever_connected = True
+                self._last_event_text = f"GAMEPAD BAGLI ({self.profile.name})"
+
+    def _reader_loop(self) -> None:
+        if os.path.exists(self.device_path):
+            self._linux_js_loop()
+            return
+
+        # Optional pygame fallback on non-Linux hosts if installed
+        if not sys.platform.startswith("linux"):
+            if self._try_pygame_loop():
+                return
+
+        # Standard Linux hot-plug watch loop (also handles late plug-in)
+        self._linux_js_loop()
+
+    def _linux_js_loop(self) -> None:
+        while not self._stop_event.is_set():
+            if not os.path.exists(self.device_path):
+                time.sleep(0.5)
+                continue
+
+            fd = None
+            try:
+                fd = os.open(self.device_path, os.O_RDONLY | os.O_NONBLOCK)
+                self._set_connected(True)
+                print(f"[+] Gamepad baglandi: {self.device_path} (profil: {self.profile.name})")
+
+                while not self._stop_event.is_set():
+                    ready, _, _ = select.select([fd], [], [], 0.2)
+                    if not ready:
+                        continue
+                    raw = os.read(fd, JS_EVENT_SIZE)
+                    if len(raw) < JS_EVENT_SIZE:
+                        raise OSError("Gamepad device closed")
+
+                    _ts, value, ev_type, number = struct.unpack("IhBB", raw)
+                    is_init = bool(ev_type & JS_EVENT_INIT)
+                    base_type = ev_type & ~JS_EVENT_INIT
+
+                    if base_type == JS_EVENT_BUTTON:
+                        self.handle_button_event(number, value != 0, is_init=is_init)
+                    elif base_type == JS_EVENT_AXIS:
+                        self.handle_axis_event(number, value / 32767.0, is_init=is_init)
+            except OSError:
+                self.handle_disconnect()
+                if self._ever_connected:
+                    print("[-] Gamepad baglantisi koptu! ACIL DUR aktif, yeniden baglanma bekleniyor...")
+                time.sleep(0.5)
+            finally:
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+
+    def _try_pygame_loop(self) -> bool:
+        try:
+            import pygame
+        except ImportError:
+            return False
+
+        try:
+            pygame.init()
+            pygame.joystick.init()
+        except Exception:
+            return False
+
+        joy = None
+        while not self._stop_event.is_set():
+            try:
+                pygame.event.pump()
+                if pygame.joystick.get_count() == 0:
+                    if joy is not None:
+                        joy = None
+                        self.handle_disconnect()
+                    time.sleep(0.5)
+                    continue
+
+                if joy is None:
+                    joy = pygame.joystick.Joystick(0)
+                    joy.init()
+                    self._set_connected(True)
+                    print(f"[+] Gamepad (pygame) baglandi: {joy.get_name()}")
+
+                for idx in range(joy.get_numaxes()):
+                    self.handle_axis_event(idx, joy.get_axis(idx), is_init=False)
+                for idx in range(joy.get_numbuttons()):
+                    self.handle_button_event(idx, bool(joy.get_button(idx)), is_init=False)
+                time.sleep(0.02)
+            except Exception:
+                joy = None
+                self.handle_disconnect()
+                time.sleep(0.5)
+        return True
+
+
+def _run_diagnostic_cli() -> None:
+    parser = argparse.ArgumentParser(description="Gamepad Baglanti ve Tus Haritasi Test Araci")
+    parser.add_argument("--test", action="store_true", help="Canli gamepad telemetrisini yazdir")
+    parser.add_argument("--device", type=str, default="/dev/input/js0", help="Linux joystick aygit yolu")
+    parser.add_argument(
+        "--profile",
+        type=str,
+        default="standard",
+        choices=list(GAMEPAD_PROFILES.keys()),
+        help="Gamepad tus profili",
+    )
+    parser.add_argument("--max-pwm", type=int, default=HARD_MAX_PWM, help=f"Maksimum PWM (<= {HARD_MAX_PWM})")
+    args = parser.parse_args()
+
+    ctrl = GamepadController(
+        device_path=args.device,
+        profile_name=args.profile,
+        initial_mode=ControlMode.MANUAL,
+        max_pwm=args.max_pwm,
+        debug_events=True,
+    )
+    ctrl.start()
+    print("=" * 64)
+    print(f"GAMEPAD TEST ARACI | Aygit: {args.device} | Profil: {args.profile}")
+    print(f"Maksimum PWM siniri: {ctrl.max_pwm}/{HARD_MAX_PWM} (Tam guc kapali)")
+    print("Cikis icin Ctrl+C basin.")
+    print("=" * 64)
+    try:
+        while True:
+            snap = ctrl.get_snapshot()
+            print(
+                f"\rBagli:{'EVET' if snap.connected else 'HAYIR':5s} | "
+                f"Mod:{snap.mode:10s} | Hiz:{snap.speed_tier:6s} | "
+                f"Gaz:{snap.throttle:+.2f} Yon:{snap.steering:+.2f} | "
+                f"PWM(L/R):{snap.manual_left_pwm:+4d}/{snap.manual_right_pwm:+4d} | "
+                f"{snap.last_event_text:<34s}",
+                end="",
+                flush=True,
+            )
+            time.sleep(0.08)
+    except KeyboardInterrupt:
+        print("\n[*] Test sonlandirildi.")
+    finally:
+        ctrl.stop()
+
+
+if __name__ == "__main__":
+    _run_diagnostic_cli()

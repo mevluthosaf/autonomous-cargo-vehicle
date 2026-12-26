@@ -30,6 +30,16 @@ from telemetry_receiver import TelemetryClient
 from navigator import CampusMap, DeliveryStatus, MissionNavigator
 from decision_arbiter import ArbiterInput, HybridDecisionArbiter
 from mqtt_bridge import MqttBridge, MqttConfig
+from motor_safety import (
+    DEFAULT_BASE_SPEED,
+    DEFAULT_MIN_SPEED,
+    HARD_MAX_PWM,
+    apply_motor_safety,
+    detect_arduino_port,
+    format_motor_packet,
+    load_motor_config,
+)
+from gamepad_controller import ControlMode, GAMEPAD_PROFILES, GamepadController
 
 # --- DONANIM VE SİSTEM TELEMETRİSİ (RASPBERRY PI OS) ---
 def get_rpi_telemetry():
@@ -103,13 +113,13 @@ class SharedState:
 
 # --- PID HIZ VE YÖN KONTROLCÜSÜ ---
 class PIDController:
-    def __init__(self, kp=0.45, ki=0.01, kd=0.15, base_speed=150, min_speed=50, max_speed=220, windup_limit=50):
+    def __init__(self, kp=0.45, ki=0.01, kd=0.15, base_speed=DEFAULT_BASE_SPEED, min_speed=DEFAULT_MIN_SPEED, max_speed=HARD_MAX_PWM, windup_limit=50):
         self.kp = kp
         self.ki = ki
         self.kd = kd
-        self.base_speed = base_speed
-        self.min_speed = min_speed
-        self.max_speed = max_speed
+        self.max_speed = max(int(min_speed), min(int(max_speed), HARD_MAX_PWM))
+        self.min_speed = min(int(min_speed), self.max_speed)
+        self.base_speed = max(self.min_speed, min(int(base_speed), self.max_speed))
         self.windup_limit = windup_limit
 
         self.integral = 0.0
@@ -502,7 +512,8 @@ class Dashboard5Inch:
     def render(self, frame, road_mask, detections, road_detected, error,
                left_pwm, right_pwm, u_fps, y_fps, action_status,
                emergency_stop, telemetry, last_sign, last_time, arduino_connected,
-               gps_badge="GPS: YOK", heading_text="--", mqtt_connected=False, mission_summary="Gorev Yok"):
+               gps_badge="GPS: YOK", heading_text="--", mqtt_connected=False, mission_summary="Gorev Yok",
+               control_mode="MANUAL", gamepad_connected=False):
 
         self.canvas[:] = self.C_BG
 
@@ -560,15 +571,17 @@ class Dashboard5Inch:
                 cv2.circle(vis_cam, (cam_w // 2, cam_h - 10), 4, self.C_CYAN, -1)
 
             # Sürüş Durumu Rozeti (Sol Üst)
-            if emergency_stop or "FREN" in action_status or "DUR" in action_status:
+            if emergency_stop or control_mode == "ESTOP" or "ACIL DUR" in action_status or "FREN" in action_status:
                 badge_color = self.C_RED
+            elif control_mode == "MANUAL":
+                badge_color = self.C_CYAN
             elif "YAVAS" in action_status:
                 badge_color = self.C_ORANGE
             else:
                 badge_color = self.C_GREEN
 
-            cv2.rectangle(vis_cam, (10, 10), (220, 36), badge_color, -1)
-            cv2.putText(vis_cam, f"[>] {action_status}", (18, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (0, 0, 0), 1, cv2.LINE_AA)
+            cv2.rectangle(vis_cam, (10, 10), (265, 36), badge_color, -1)
+            cv2.putText(vis_cam, f"[{control_mode[:4]}] {action_status[:22]}", (16, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (0, 0, 0), 1, cv2.LINE_AA)
 
             self.canvas[cam_y:cam_y + cam_h, cam_x:cam_x + cam_w] = vis_cam
         else:
@@ -634,13 +647,15 @@ class Dashboard5Inch:
         cv2.putText(self.canvas, err_str, (p_x + 175, curr_y), cv2.FONT_HERSHEY_SIMPLEX, 0.43, err_color, 1, cv2.LINE_AA)
         curr_y += 20
 
-        # Motor PWM Barları
-        cv2.putText(self.canvas, f"Sol PWM: {left_pwm:3d}", (p_x + 14, curr_y), cv2.FONT_HERSHEY_SIMPLEX, 0.38, self.C_WHITE, 1, cv2.LINE_AA)
-        self.draw_progress_bar(p_x + 120, curr_y - 9, 135, 9, (left_pwm / 255.0) * 100, self.C_CYAN)
+        # Motor PWM Barları (ters yön negatif değerleri de destekler)
+        left_bar_color = self.C_ORANGE if left_pwm < 0 else self.C_CYAN
+        right_bar_color = self.C_ORANGE if right_pwm < 0 else self.C_CYAN
+        cv2.putText(self.canvas, f"Sol PWM:{left_pwm:+4d}", (p_x + 14, curr_y), cv2.FONT_HERSHEY_SIMPLEX, 0.37, self.C_WHITE, 1, cv2.LINE_AA)
+        self.draw_progress_bar(p_x + 120, curr_y - 9, 135, 9, (abs(left_pwm) / 255.0) * 100, left_bar_color)
         curr_y += 18
 
-        cv2.putText(self.canvas, f"Sag PWM: {right_pwm:3d}", (p_x + 14, curr_y), cv2.FONT_HERSHEY_SIMPLEX, 0.38, self.C_WHITE, 1, cv2.LINE_AA)
-        self.draw_progress_bar(p_x + 120, curr_y - 9, 135, 9, (right_pwm / 255.0) * 100, self.C_CYAN)
+        cv2.putText(self.canvas, f"Sag PWM:{right_pwm:+4d}", (p_x + 14, curr_y), cv2.FONT_HERSHEY_SIMPLEX, 0.37, self.C_WHITE, 1, cv2.LINE_AA)
+        self.draw_progress_bar(p_x + 120, curr_y - 9, 135, 9, (abs(right_pwm) / 255.0) * 100, right_bar_color)
         curr_y += 24
 
         # --- D. SON TESPİT EDİLEN LEVHA & GPS/PUSULA ---
@@ -660,19 +675,23 @@ class Dashboard5Inch:
         cv2.rectangle(self.canvas, (b_x, b_y), (b_x + b_w, b_y + b_h), self.C_PANEL, -1)
         cv2.rectangle(self.canvas, (b_x, b_y), (b_x + b_w, b_y + b_h), self.C_BORDER, 1)
 
-        ard_text = "[+] ARDUINO: BAGLI" if arduino_connected else "[-] ARDUINO: SIM"
+        ard_text = "[+] ARD: BAGLI" if arduino_connected else "[-] ARD: SIM"
         ard_color = self.C_GREEN if arduino_connected else self.C_ORANGE
-        cv2.putText(self.canvas, ard_text, (b_x + 15, b_y + 25), cv2.FONT_HERSHEY_SIMPLEX, 0.43, ard_color, 1, cv2.LINE_AA)
+        cv2.putText(self.canvas, ard_text, (b_x + 15, b_y + 25), cv2.FONT_HERSHEY_SIMPLEX, 0.42, ard_color, 1, cv2.LINE_AA)
+
+        pad_text = "[+] PAD: BAGLI" if gamepad_connected else "[-] PAD: YOK"
+        pad_color = self.C_GREEN if gamepad_connected else self.C_ORANGE
+        cv2.putText(self.canvas, pad_text, (b_x + 175, b_y + 25), cv2.FONT_HERSHEY_SIMPLEX, 0.42, pad_color, 1, cv2.LINE_AA)
 
         mqtt_text = "[+] MQTT: ONLINE" if mqtt_connected else "[-] MQTT: OFFLINE"
         mqtt_color = self.C_GREEN if mqtt_connected else self.C_ORANGE
-        cv2.putText(self.canvas, mqtt_text, (b_x + 215, b_y + 25), cv2.FONT_HERSHEY_SIMPLEX, 0.43, mqtt_color, 1, cv2.LINE_AA)
+        cv2.putText(self.canvas, mqtt_text, (b_x + 335, b_y + 25), cv2.FONT_HERSHEY_SIMPLEX, 0.42, mqtt_color, 1, cv2.LINE_AA)
 
         time_str = datetime.datetime.now().strftime("%d.%m.%Y - %H:%M:%S")
-        cv2.putText(self.canvas, time_str, (b_x + 580, b_y + 25), cv2.FONT_HERSHEY_SIMPLEX, 0.43, self.C_TEXT_MUTED, 1, cv2.LINE_AA)
+        cv2.putText(self.canvas, time_str, (b_x + 580, b_y + 25), cv2.FONT_HERSHEY_SIMPLEX, 0.42, self.C_TEXT_MUTED, 1, cv2.LINE_AA)
 
-        nav_info = f"KARAR: {action_status} | SOL: {left_pwm:3d} PWM - SAG: {right_pwm:3d} PWM"
-        cv2.putText(self.canvas, nav_info, (b_x + 15, b_y + 48), cv2.FONT_HERSHEY_SIMPLEX, 0.44, self.C_WHITE, 1, cv2.LINE_AA)
+        nav_info = f"MOD: {control_mode} | {action_status[:34]} | SOL:{left_pwm:+4d} SAG:{right_pwm:+4d} (MAX:{HARD_MAX_PWM})"
+        cv2.putText(self.canvas, nav_info, (b_x + 15, b_y + 48), cv2.FONT_HERSHEY_SIMPLEX, 0.41, self.C_WHITE, 1, cv2.LINE_AA)
 
         return self.canvas
 
@@ -785,10 +804,28 @@ def main():
     parser.add_argument("--no-mqtt", action="store_true", help="MQTT uzak bağlantısını devre dışı bırak")
     parser.add_argument("--free-drive", action="store_true", help="Mobil görev beklemeden serbest sürüş testi yap")
     parser.add_argument("--allow-no-sensor", action="store_true", help="Sensör telefonu bağlı değilken de sürüşe izin ver (masaüstü test)")
+    parser.add_argument("--max-pwm", type=int, default=HARD_MAX_PWM, help=f"Motor maksimum PWM üst sınırı (<= {HARD_MAX_PWM})")
+    parser.add_argument("--gamepad-device", type=str, default="/dev/input/js0", help="Linux gamepad aygıt yolu")
+    parser.add_argument("--gamepad-profile", type=str, default="", choices=[""] + list(GAMEPAD_PROFILES.keys()),
+                        help="Gamepad tuş profili (boş ise motor_config.json değeri)")
+    parser.add_argument("--no-gamepad", action="store_true", help="Gamepad kontrolünü devre dışı bırak")
+    parser.add_argument("--auto-start", action="store_true", help="Başlangıçta MANUEL yerine doğrudan OTONOM modda başla")
+    parser.add_argument("--strict-mission", action="store_true", help="Gamepad ile otonom açılsa bile aktif MQTT görevi zorunlu olsun")
     parser.add_argument("--gui", action="store_true", default=True, help="5 inç Kokpit Telemetri Arayüzünü Aç (Varsayılan: Açık)")
     parser.add_argument("--no-gui", dest="gui", action="store_false", help="Arayüzü kapat, yalnızca terminal telemetrisi")
     parser.add_argument("--fullscreen", action="store_true", help="Arayüzü 5 inç ekranda tam ekran yap (Kiosk Modu)")
     args = parser.parse_args()
+
+    # Motor Güvenlik & Kalibrasyon Yapılandırması (Asla HARD_MAX_PWM üstüne çıkamaz)
+    motor_cfg = load_motor_config()
+    motor_cfg.max_pwm = max(DEFAULT_MIN_SPEED, min(motor_cfg.max_pwm, int(args.max_pwm), HARD_MAX_PWM))
+    gamepad_profile = args.gamepad_profile or motor_cfg.gamepad_profile
+    if gamepad_profile not in GAMEPAD_PROFILES:
+        gamepad_profile = "standard"
+    print(
+        f"[+] Motor güvenliği yüklendi: MAX_PWM={motor_cfg.max_pwm}/{HARD_MAX_PWM}, "
+        f"swap={motor_cfg.swap_left_right}, inv_L={motor_cfg.invert_left}, inv_R={motor_cfg.invert_right}"
+    )
 
     # YOLO Model Kontrolü
     if not os.path.exists(args.yolo):
@@ -799,11 +836,12 @@ def main():
             args.yolo = "yolov8n.pt"
             print(f"[!] Belirtilen YOLO modeli bulunamadı, genel {args.yolo} kullanılıyor.")
 
-    # Arduino Bağlantısı
+    # Arduino Bağlantısı (otomatik port tespiti destekli)
+    serial_port = args.serial_port if os.path.exists(args.serial_port) else detect_arduino_port(args.serial_port)
     try:
-        arduino = serial.Serial(port=args.serial_port, baudrate=9600, timeout=0.1)
+        arduino = serial.Serial(port=serial_port, baudrate=9600, timeout=0.1)
         time.sleep(2)
-        print(f"[+] Arduino bağlantısı kuruldu ({args.serial_port}).")
+        print(f"[+] Arduino bağlantısı kuruldu ({serial_port}).")
         arduino_connected = True
     except Exception as e:
         print(f"[-] Arduino bağlantı uyarısı: {e} (Simülasyon Modu)")
@@ -829,8 +867,25 @@ def main():
 
     shared_state = SharedState()
     shared_state.arduino_connected = arduino_connected
-    pid = PIDController(kp=0.45, ki=0.01, kd=0.15, base_speed=150)
-    arbiter = HybridDecisionArbiter(base_speed=150, min_speed=50, max_speed=220)
+    pid = PIDController(kp=0.45, ki=0.01, kd=0.15, base_speed=min(DEFAULT_BASE_SPEED, motor_cfg.max_pwm), min_speed=DEFAULT_MIN_SPEED, max_speed=motor_cfg.max_pwm)
+    arbiter = HybridDecisionArbiter(base_speed=min(DEFAULT_BASE_SPEED, motor_cfg.max_pwm), min_speed=DEFAULT_MIN_SPEED, max_speed=motor_cfg.max_pwm)
+
+    # Gamepad Kontrolcüsü (Her zaman bağlı: Manuel / Otonom / Acil Dur)
+    gamepad = None
+    if not args.no_gamepad:
+        initial_mode = ControlMode.AUTONOMOUS if args.auto_start else ControlMode.MANUAL
+        gamepad = GamepadController(
+            device_path=args.gamepad_device,
+            profile_name=gamepad_profile,
+            initial_mode=initial_mode,
+            max_pwm=motor_cfg.max_pwm,
+        )
+        gamepad.start()
+        print(
+            f"[+] Gamepad dinleyici aktif ({args.gamepad_device}, profil={gamepad_profile}, başlangıç={initial_mode})."
+        )
+    else:
+        print("[!] Gamepad devre dışı (--no-gamepad): doğrudan OTONOM modda çalışılıyor.")
 
     # Kampüs Geneli Uzak Bağlantı (MQTT Köprüsü)
     mqtt_bridge = None
@@ -855,6 +910,11 @@ def main():
         def _handle_estop(active: bool):
             with shared_state.lock:
                 shared_state.admin_estop = active
+            if gamepad is not None:
+                if active:
+                    gamepad.trigger_estop("MQTT ADMIN E-STOP")
+                else:
+                    gamepad.clear_estop(force=True)
             ok, msg = navigator.set_emergency_stop(active)
             if active and arduino:
                 try:
@@ -922,6 +982,7 @@ def main():
     last_mqtt_telemetry_ts = 0.0
     last_mqtt_mission_ts = 0.0
     last_mission_status = ""
+    prev_control_mode = ""
 
     try:
         while shared_state.running:
@@ -946,6 +1007,39 @@ def main():
                 last_time = shared_state.last_detected_time
                 admin_estop = shared_state.admin_estop
 
+            # 0. Gamepad Durumunu Oku ve Mod Geçişlerini Yönet
+            pad_snap = gamepad.get_snapshot() if gamepad is not None else None
+            if pad_snap is not None:
+                control_mode = pad_snap.mode
+                gamepad_connected = pad_snap.connected
+            else:
+                control_mode = ControlMode.ESTOP if admin_estop else ControlMode.AUTONOMOUS
+                gamepad_connected = False
+
+            if control_mode != prev_control_mode:
+                if control_mode == ControlMode.ESTOP:
+                    navigator.set_emergency_stop(True)
+                    pid.reset()
+                    arbiter.heading_pid.reset()
+                    print(f"[MOD] -> ESTOP ({pad_snap.estop_reason if pad_snap else 'ADMIN E-STOP'})")
+                elif prev_control_mode == ControlMode.ESTOP and control_mode == ControlMode.MANUAL:
+                    with shared_state.lock:
+                        shared_state.admin_estop = False
+                    admin_estop = False
+                    navigator.set_emergency_stop(False)
+                    pid.reset()
+                    arbiter.heading_pid.reset()
+                    print("[MOD] ESTOP kaldırıldı -> MANUEL")
+                elif control_mode == ControlMode.MANUAL:
+                    pid.reset()
+                    arbiter.heading_pid.reset()
+                    print("[MOD] -> MANUEL (Gamepad sürüşü aktif)")
+                elif control_mode == ControlMode.AUTONOMOUS:
+                    pid.reset()
+                    arbiter.heading_pid.reset()
+                    print("[MOD] -> OTONOM (Yapay zeka sürüşü aktif)")
+                prev_control_mode = control_mode
+
             # 1. Sensör Telefonu Verisini Oku (GPS + Pusula/IMU)
             sensor_snap = telemetry_client.get_latest()
             sensor_stale = telemetry_client.is_stale(timeout_s=2.5)
@@ -965,32 +1059,94 @@ def main():
 
             mission_status = navigator.get_status()
 
-            # 3. Hibrit Karar Hakemi (U-Net + YOLO + GPS + Pusula + E-Stop)
-            decision = arbiter.decide(
-                ArbiterInput(
-                    now=now,
-                    road_detected=road_detected,
-                    vision_error_px=error,
-                    vision_left_pwm=pid_left,
-                    vision_right_pwm=pid_right,
-                    yolo_emergency_stop=yolo_emergency,
-                    yolo_active_sign=active_sign,
-                    yolo_speed_multiplier=speed_mult,
-                    mission_status=mission_status,
-                    admin_estop=admin_estop,
-                    free_drive=args.free_drive,
-                    require_sensor=(not args.allow_no_sensor),
-                    sensor=sensor_snap,
-                    sensor_stale=sensor_stale,
-                    guidance=guidance,
+            # 3. Mod Bazlı Motor Kararı (ESTOP > MANUEL > OTONOM)
+            effective_estop = bool(admin_estop or control_mode == ControlMode.ESTOP)
+            if effective_estop:
+                pid.reset()
+                arbiter.heading_pid.reset()
+                estop_label = pad_snap.estop_reason if (pad_snap and pad_snap.estop_reason) else "E-STOP"
+                decision = arbiter.decide(
+                    ArbiterInput(
+                        now=now,
+                        road_detected=road_detected,
+                        vision_error_px=error,
+                        vision_left_pwm=0,
+                        vision_right_pwm=0,
+                        yolo_emergency_stop=yolo_emergency,
+                        yolo_active_sign=active_sign,
+                        yolo_speed_multiplier=speed_mult,
+                        mission_status=mission_status,
+                        admin_estop=True,
+                        free_drive=args.free_drive,
+                        require_sensor=(not args.allow_no_sensor),
+                        sensor=sensor_snap,
+                        sensor_stale=sensor_stale,
+                        guidance=guidance,
+                    )
                 )
-            )
-            final_left = decision.left_pwm
-            final_right = decision.right_pwm
+                decision.action_status = f"ACIL DUR ({estop_label})"
+                raw_left, raw_right = 0, 0
+                send_hard_brake = True
+            elif control_mode == ControlMode.MANUAL:
+                raw_left = pad_snap.manual_left_pwm if pad_snap else 0
+                raw_right = pad_snap.manual_right_pwm if pad_snap else 0
+                manual_status = (
+                    f"MANUEL ({pad_snap.speed_tier})"
+                    if (pad_snap and pad_snap.connected)
+                    else "MANUEL (GAMEPAD YOK)"
+                )
+                # Keep telemetry payload consistent with current manual driving state
+                from decision_arbiter import ArbiterDecision
+                decision = ArbiterDecision(
+                    left_pwm=raw_left,
+                    right_pwm=raw_right,
+                    action_status=manual_status,
+                    pid_state="MANUAL" if (raw_left != 0 or raw_right != 0) else "IDLE",
+                    steering_angle_deg=round((pad_snap.steering * 35.0) if pad_snap else 0.0, 1),
+                    send_hard_brake=False,
+                    error_codes=[] if gamepad_connected else ["WARN-600: GAMEPAD_NOT_CONNECTED"],
+                )
+                send_hard_brake = False
+            else:
+                effective_free_drive = args.free_drive or (
+                    not args.strict_mission and mission_status == DeliveryStatus.PREPARING
+                )
+                decision = arbiter.decide(
+                    ArbiterInput(
+                        now=now,
+                        road_detected=road_detected,
+                        vision_error_px=error,
+                        vision_left_pwm=pid_left,
+                        vision_right_pwm=pid_right,
+                        yolo_emergency_stop=yolo_emergency,
+                        yolo_active_sign=active_sign,
+                        yolo_speed_multiplier=speed_mult,
+                        mission_status=mission_status,
+                        admin_estop=admin_estop,
+                        free_drive=effective_free_drive,
+                        require_sensor=(not args.allow_no_sensor),
+                        sensor=sensor_snap,
+                        sensor_stale=sensor_stale,
+                        guidance=guidance,
+                    )
+                )
+                raw_left = decision.left_pwm
+                raw_right = decision.right_pwm
+                decision.action_status = f"OTONOM: {decision.action_status}"
+                send_hard_brake = decision.send_hard_brake
+
+            # 4. Tek Merkezden Güvenlik Limiti + Yön Kalibrasyonu Uygula ve Arduino'ya Gönder
+            if send_hard_brake:
+                final_left, final_right = 0, 0
+                cmd_packet = "B<0,0>\n"
+            else:
+                final_left, final_right = apply_motor_safety(raw_left, raw_right, config=motor_cfg)
+                cmd_packet = f"<{final_left},{final_right}>\n"
+
+            decision.left_pwm = final_left
+            decision.right_pwm = final_right
             action_status = decision.action_status
 
-            # 4. Arduino'ya Motor Komutu Gönder
-            cmd_packet = f"B<0,0>\n" if decision.send_hard_brake else f"<{final_left},{final_right}>\n"
             if arduino:
                 try:
                     arduino.write(cmd_packet.encode())
@@ -1012,7 +1168,7 @@ def main():
                         rpi_telemetry=rpi_telemetry,
                         pid_controller=pid,
                         cargo_lid_locked=navigator.cargo_lid_locked,
-                        admin_estop=admin_estop,
+                        admin_estop=effective_estop,
                         vision_error_px=error,
                         fallback_lat=fallback_pt.lat,
                         fallback_lon=fallback_pt.lon,
@@ -1053,7 +1209,7 @@ def main():
                     u_fps=u_fps,
                     y_fps=y_fps,
                     action_status=action_status,
-                    emergency_stop=(yolo_emergency or admin_estop),
+                    emergency_stop=(yolo_emergency or effective_estop),
                     telemetry=rpi_telemetry,
                     last_sign=last_sign,
                     last_time=last_time,
@@ -1062,6 +1218,8 @@ def main():
                     heading_text=heading_text,
                     mqtt_connected=mqtt_connected,
                     mission_summary=mission_summary,
+                    control_mode=control_mode,
+                    gamepad_connected=gamepad_connected,
                 )
 
                 cv2.imshow(window_name, dash_img)
@@ -1075,8 +1233,9 @@ def main():
             # Konsol Telemetrisi (Her 10 döngüde bir)
             if islem_sayaci % 10 == 0 and not args.gui:
                 print(
-                    f"[{rpi_telemetry['cpu_temp']:.1f}°C | MQTT:{'ON' if mqtt_connected else 'OFF'} | {gps_badge} | {heading_text}] "
-                    f"U-Net:{u_fps:4.1f} YOLO:{y_fps:4.1f} | {action_status:<22} | PWM:{final_left:3d}/{final_right:3d}"
+                    f"[{rpi_telemetry['cpu_temp']:.1f}°C | PAD:{'ON' if gamepad_connected else 'OFF'} | "
+                    f"MOD:{control_mode:<10} | MQTT:{'ON' if mqtt_connected else 'OFF'} | {gps_badge}] "
+                    f"U-Net:{u_fps:4.1f} YOLO:{y_fps:4.1f} | {action_status:<26} | PWM:{final_left:+4d}/{final_right:+4d}"
                 )
 
     except KeyboardInterrupt:
@@ -1084,6 +1243,8 @@ def main():
     finally:
         shared_state.running = False
         time.sleep(0.2)
+        if gamepad is not None:
+            gamepad.stop()
         telemetry_client.stop()
         if mqtt_bridge is not None:
             mqtt_bridge.stop()
@@ -1094,7 +1255,7 @@ def main():
             except Exception:
                 pass
         cv2.destroyAllWindows()
-        print("[+] Kokpit arayüzü, sensör alıcısı ve MQTT köprüsü güvenle kapatıldı.")
+        print("[+] Kokpit arayüzü, gamepad, sensör alıcısı ve MQTT köprüsü güvenle kapatıldı.")
 
 
 if __name__ == "__main__":

@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 import time
 from typing import List, Optional
 
+from motor_safety import DEFAULT_BASE_SPEED, DEFAULT_MIN_SPEED, HARD_MAX_PWM
 from navigator import DeliveryStatus, HeadingPIDController, NavigationGuidance
 from telemetry_receiver import TelemetrySnapshot
 
@@ -65,18 +66,18 @@ class HybridDecisionArbiter:
 
     def __init__(
         self,
-        base_speed: int = 150,
-        min_speed: int = 50,
-        max_speed: int = 220,
+        base_speed: int = DEFAULT_BASE_SPEED,
+        min_speed: int = DEFAULT_MIN_SPEED,
+        max_speed: int = HARD_MAX_PWM,
         max_tilt_deg: float = 28.0,
         junction_heading_thresh_deg: float = 25.0,
         vision_weight: float = 0.75,
         nav_weight: float = 0.25,
         vision_lost_grace_s: float = 2.0,
     ) -> None:
-        self.base_speed = base_speed
-        self.min_speed = min_speed
-        self.max_speed = max_speed
+        self.max_speed = max(int(min_speed), min(int(max_speed), HARD_MAX_PWM))
+        self.min_speed = min(int(min_speed), self.max_speed)
+        self.base_speed = max(self.min_speed, min(int(base_speed), self.max_speed))
         self.max_tilt_deg = max_tilt_deg
         self.junction_heading_thresh_deg = junction_heading_thresh_deg
         self.vision_weight = vision_weight

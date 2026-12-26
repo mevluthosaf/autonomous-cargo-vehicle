@@ -20,6 +20,18 @@ import serial
 import time
 import segmentation_models_pytorch as smp
 
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
+
+from motor_safety import (
+    DEFAULT_BASE_SPEED,
+    DEFAULT_MIN_SPEED,
+    HARD_MAX_PWM,
+    detect_arduino_port,
+    format_motor_packet,
+    load_motor_config,
+)
+
 # Donanım ayarı
 CIHAZ = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 print("=" * 40)
@@ -40,11 +52,14 @@ except Exception as e:
     print(f"[-] Model yükleme hatası ({MODEL_PATH}): {e}")
     exit()
 
+motor_cfg = load_motor_config()
+serial_port = detect_arduino_port("/dev/ttyUSB0")
+
 # Arduino bağlantısı
 try:
-    arduino = serial.Serial(port='/dev/ttyUSB0', baudrate=9600, timeout=0.1)
+    arduino = serial.Serial(port=serial_port, baudrate=9600, timeout=0.1)
     time.sleep(2)
-    print("[+] Arduino bağlantısı kuruldu (/dev/ttyUSB0).")
+    print(f"[+] Arduino bağlantısı kuruldu ({serial_port}).")
 except Exception as e:
     print(f"[-] Arduino bağlantı hatası: {e}")
     arduino = None
@@ -55,13 +70,13 @@ class PIDController:
     Otonom şerit ve yol takibi için PID kontrolcüsü.
     error = yol_merkezi_x - goruntu_merkezi_x
     """
-    def __init__(self, kp=0.45, ki=0.01, kd=0.15, base_speed=150, min_speed=50, max_speed=220, windup_limit=50):
+    def __init__(self, kp=0.45, ki=0.01, kd=0.15, base_speed=DEFAULT_BASE_SPEED, min_speed=DEFAULT_MIN_SPEED, max_speed=HARD_MAX_PWM, windup_limit=50):
         self.kp = kp
         self.ki = ki
         self.kd = kd
-        self.base_speed = base_speed
-        self.min_speed = min_speed
-        self.max_speed = max_speed
+        self.max_speed = max(int(min_speed), min(int(max_speed), HARD_MAX_PWM))
+        self.min_speed = min(int(min_speed), self.max_speed)
+        self.base_speed = max(self.min_speed, min(int(base_speed), self.max_speed))
         self.windup_limit = windup_limit
 
         self.integral = 0.0
@@ -110,7 +125,7 @@ class PIDController:
         self.last_time = None
 
 
-pid = PIDController(kp=0.45, ki=0.01, kd=0.15, base_speed=150)
+pid = PIDController(kp=0.45, ki=0.01, kd=0.15, base_speed=DEFAULT_BASE_SPEED, max_speed=motor_cfg.max_pwm)
 
 
 def tahmin_et(kamera_karesi):
@@ -176,7 +191,7 @@ try:
             if road_center_x is not None:
                 error = road_center_x - img_center_x
                 left_speed, right_speed, correction = pid.compute(error)
-                cmd_packet = f"<{left_speed},{right_speed}>\n"
+                cmd_packet = format_motor_packet(left_speed, right_speed, config=motor_cfg)
 
                 # Durum metni belirleme (görsel telemetri)
                 if abs(error) <= 25:
@@ -192,7 +207,7 @@ try:
                 )
             else:
                 pid.reset()
-                cmd_packet = "<0,0>\n"
+                cmd_packet = format_motor_packet(0, 0, hard_brake=False, config=motor_cfg)
                 telemetri = f"[# {islem_sayaci:04d}] Yön: YOL YOK   | Hata:  YOK | PWM (Sol/Sağ):   0/  0 (FREN)"
 
             # Arduino'ya paket gönderme (<left,right>)
@@ -208,8 +223,8 @@ except KeyboardInterrupt:
 finally:
     cap.release()
     if arduino:
-        # Program kapanırken motorları durdur
-        arduino.write(b"<0,0>\n")
+        # Program kapanırken motorları anında durdur
+        arduino.write(b"B<0,0>\n")
         arduino.close()
     print("[*] Donanım bağlantıları güvenle kapatıldı. İyi çalışmalar!")
     print("=" * 40)

@@ -28,6 +28,15 @@ from telemetry_receiver import (
 from navigator import CampusMap, DeliveryStatus, MissionNavigator, NavigationGuidance
 from decision_arbiter import ArbiterInput, HybridDecisionArbiter
 from mqtt_bridge import MqttBridge, MqttConfig
+from motor_safety import (
+    HARD_MAX_PWM,
+    MotorConfig,
+    apply_motor_safety,
+    format_motor_packet,
+    load_motor_config,
+    save_motor_config,
+)
+from gamepad_controller import ControlMode, GamepadController, SPEED_TIER_NORMAL, SPEED_TIER_SLOW
 
 
 MAP_JSON = os.path.join(ANA_DIR, "data", "selcuk_bisiklet_yollari.json")
@@ -335,6 +344,184 @@ class TestMqttBridgeRouting(unittest.TestCase):
         self.assertEqual(published[0][0], f"{prefix}/cmd/ack")
         self.assertEqual(published[0][1]["cmd_id"], "c1")
         self.assertTrue(published[0][1]["ok"])
+
+
+class TestMotorSafety(unittest.TestCase):
+    def test_hard_pwm_cap_cannot_be_exceeded(self):
+        cfg = MotorConfig(max_pwm=255)
+        self.assertEqual(cfg.max_pwm, HARD_MAX_PWM)
+        self.assertEqual(apply_motor_safety(255, -255, cfg), (HARD_MAX_PWM, -HARD_MAX_PWM))
+        self.assertEqual(apply_motor_safety(999, -999, MotorConfig()), (HARD_MAX_PWM, -HARD_MAX_PWM))
+
+    def test_polarity_invert_and_channel_swap(self):
+        self.assertEqual(apply_motor_safety(100, 80, MotorConfig(invert_left=True)), (-100, 80))
+        self.assertEqual(apply_motor_safety(100, 80, MotorConfig(invert_right=True)), (100, -80))
+        self.assertEqual(apply_motor_safety(100, 80, MotorConfig(swap_left_right=True)), (80, 100))
+        # Swap then invert left (physical channel A): logical (100, 80) -> swap (80, 100) -> inv_A (-80, 100)
+        self.assertEqual(
+            apply_motor_safety(100, 80, MotorConfig(swap_left_right=True, invert_left=True)),
+            (-80, 100),
+        )
+
+    def test_format_motor_packet_and_hard_brake(self):
+        self.assertEqual(format_motor_packet(250, -250, hard_brake=False), f"<{HARD_MAX_PWM},-{HARD_MAX_PWM}>\n")
+        self.assertEqual(format_motor_packet(250, -250, hard_brake=True), "B<0,0>\n")
+
+    def test_config_save_load_roundtrip(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "motor_config.json")
+            orig = MotorConfig(invert_left=True, invert_right=False, swap_left_right=True, max_pwm=255, gamepad_profile="playstation")
+            save_motor_config(orig, path)
+            loaded = load_motor_config(path)
+            self.assertTrue(loaded.invert_left)
+            self.assertFalse(loaded.invert_right)
+            self.assertTrue(loaded.swap_left_right)
+            self.assertEqual(loaded.max_pwm, HARD_MAX_PWM)
+            self.assertEqual(loaded.gamepad_profile, "playstation")
+
+
+class TestGamepadController(unittest.TestCase):
+    def setUp(self):
+        self.pad = GamepadController(profile_name="standard", initial_mode=ControlMode.MANUAL, max_pwm=HARD_MAX_PWM)
+        self.pad._set_connected(True)
+
+    def test_starts_in_manual_and_deadzone_zero(self):
+        snap = self.pad.get_snapshot()
+        self.assertEqual(snap.mode, ControlMode.MANUAL)
+        self.pad.handle_axis_event(1, 0.08)
+        self.pad.handle_axis_event(0, -0.05)
+        snap = self.pad.get_snapshot()
+        self.assertEqual((snap.manual_left_pwm, snap.manual_right_pwm), (0, 0))
+
+    def test_manual_arcade_drive_and_speed_tiers(self):
+        # Forward stick (Linux Y=-1.0 means forward)
+        self.pad.handle_axis_event(1, -1.0)
+        self.pad.handle_axis_event(0, 0.0)
+        snap_norm = self.pad.get_snapshot()
+        self.assertEqual(snap_norm.speed_tier, "NORMAL")
+        self.assertEqual(snap_norm.manual_left_pwm, snap_norm.manual_right_pwm)
+        self.assertGreater(snap_norm.manual_left_pwm, 0)
+        self.assertLessEqual(snap_norm.manual_left_pwm, SPEED_TIER_NORMAL)
+
+        # Reverse stick (Linux Y=+1.0 means reverse)
+        self.pad.handle_axis_event(1, 1.0)
+        snap_rev = self.pad.get_snapshot()
+        self.assertLess(snap_rev.manual_left_pwm, 0)
+        self.assertEqual(snap_rev.manual_left_pwm, snap_rev.manual_right_pwm)
+
+        # Right turn (forward + X=+1.0 -> left > right)
+        self.pad.handle_axis_event(1, -0.8)
+        self.pad.handle_axis_event(0, 1.0)
+        snap_right = self.pad.get_snapshot()
+        self.assertGreater(snap_right.manual_left_pwm, snap_right.manual_right_pwm)
+
+        # Left turn (forward + X=-1.0 -> right > left)
+        self.pad.handle_axis_event(0, -1.0)
+        snap_left = self.pad.get_snapshot()
+        self.assertGreater(snap_left.manual_right_pwm, snap_left.manual_left_pwm)
+
+        # Slow tier (LB = button 4)
+        self.pad.handle_axis_event(1, -1.0)
+        self.pad.handle_axis_event(0, 0.0)
+        self.pad.handle_button_event(4, True)
+        snap_slow = self.pad.get_snapshot()
+        self.assertEqual(snap_slow.speed_tier, "YAVAS")
+        self.assertLessEqual(abs(snap_slow.manual_left_pwm), SPEED_TIER_SLOW)
+        self.pad.handle_button_event(4, False)
+
+        # Fast tier (RB = button 5) MUST still never exceed HARD_MAX_PWM (175)
+        self.pad.handle_button_event(5, True)
+        snap_fast = self.pad.get_snapshot()
+        self.assertEqual(snap_fast.speed_tier, "HIZLI")
+        self.assertEqual(snap_fast.manual_left_pwm, HARD_MAX_PWM)
+        self.assertLess(snap_fast.manual_left_pwm, 255)
+
+    def test_init_events_do_not_trigger_mode_changes(self):
+        self.pad.handle_button_event(1, True, is_init=True)  # B (estop) init
+        self.pad.handle_button_event(3, True, is_init=True)  # Y (toggle auto) init
+        self.assertEqual(self.pad.get_snapshot().mode, ControlMode.MANUAL)
+
+    def test_mode_toggle_estop_latch_and_safe_reset(self):
+        # Toggle MANUAL -> AUTONOMOUS via Y (3)
+        self.pad.handle_button_event(3, True)
+        self.pad.handle_button_event(3, False)
+        self.assertEqual(self.pad.get_snapshot().mode, ControlMode.AUTONOMOUS)
+
+        # Stop auto via A (0) -> MANUAL
+        self.pad.handle_button_event(0, True)
+        self.pad.handle_button_event(0, False)
+        self.assertEqual(self.pad.get_snapshot().mode, ControlMode.MANUAL)
+
+        # Re-enter AUTONOMOUS via Start (7)
+        self.pad.handle_button_event(7, True)
+        self.pad.handle_button_event(7, False)
+        self.assertEqual(self.pad.get_snapshot().mode, ControlMode.AUTONOMOUS)
+
+        # Emergency stop during autonomous via B (1)
+        self.pad.handle_button_event(1, True)
+        self.pad.handle_button_event(1, False)
+        snap_estop = self.pad.get_snapshot()
+        self.assertEqual(snap_estop.mode, ControlMode.ESTOP)
+        self.assertEqual((snap_estop.manual_left_pwm, snap_estop.manual_right_pwm), (0, 0))
+
+        # Latched: pressing Start (7) or Y (3) must NOT leave ESTOP
+        self.pad.handle_button_event(7, True)
+        self.pad.handle_button_event(7, False)
+        self.pad.handle_button_event(3, True)
+        self.pad.handle_button_event(3, False)
+        self.assertEqual(self.pad.get_snapshot().mode, ControlMode.ESTOP)
+
+        # Safe clear: refuse while throttle is deflected
+        self.pad.handle_axis_event(1, -0.8)
+        self.pad.handle_button_event(2, True)  # X (clear estop)
+        self.pad.handle_button_event(2, False)
+        self.assertEqual(self.pad.get_snapshot().mode, ControlMode.ESTOP)
+
+        # Center stick and press X -> exits ESTOP into MANUAL (never straight to AUTONOMOUS)
+        self.pad.handle_axis_event(1, 0.0)
+        self.pad.handle_button_event(2, True)
+        self.pad.handle_button_event(2, False)
+        self.assertEqual(self.pad.get_snapshot().mode, ControlMode.MANUAL)
+
+    def test_disconnect_triggers_estop(self):
+        self.pad.handle_button_event(3, True)  # AUTONOMOUS
+        self.pad.handle_button_event(3, False)
+        self.assertEqual(self.pad.get_snapshot().mode, ControlMode.AUTONOMOUS)
+        self.pad.handle_disconnect()
+        snap = self.pad.get_snapshot()
+        self.assertFalse(snap.connected)
+        self.assertEqual(snap.mode, ControlMode.ESTOP)
+        self.assertEqual((snap.manual_left_pwm, snap.manual_right_pwm), (0, 0))
+
+
+class TestArbiterPowerCap(unittest.TestCase):
+    def test_arbiter_clamps_high_requested_max_speed(self):
+        arb = HybridDecisionArbiter(base_speed=250, min_speed=45, max_speed=255)
+        self.assertEqual(arb.max_speed, HARD_MAX_PWM)
+        self.assertLessEqual(arb.base_speed, HARD_MAX_PWM)
+
+        d = arb.decide(
+            ArbiterInput(
+                now=10.0,
+                road_detected=True,
+                vision_error_px=0,
+                vision_left_pwm=255,
+                vision_right_pwm=255,
+                yolo_emergency_stop=False,
+                yolo_active_sign=None,
+                yolo_speed_multiplier=1.0,
+                mission_status=DeliveryStatus.IN_TRANSIT,
+                admin_estop=False,
+                free_drive=True,
+                require_sensor=False,
+                sensor=None,
+                sensor_stale=True,
+                guidance=NavigationGuidance(has_active_route=False),
+            )
+        )
+        self.assertLessEqual(abs(d.left_pwm), HARD_MAX_PWM)
+        self.assertLessEqual(abs(d.right_pwm), HARD_MAX_PWM)
 
 
 if __name__ == "__main__":

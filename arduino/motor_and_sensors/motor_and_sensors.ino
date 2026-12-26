@@ -1,6 +1,6 @@
 
 // =================================================================
-// Otonom Kargo Araci - L298N PWM ve PID Motor Kontrol Yazilimi
+// Otonom Kargo Araci - L298N 12V Guvenli PWM ve PID Motor Kontrol
 // Pinler: 5, 6, 9, 10 (Arduino Uno Donanimsal PWM Pinleri)
 // =================================================================
 
@@ -43,7 +43,9 @@ public:
   int available(void);
   int read(void);
   size_t print(const char *s);
+  size_t print(int v);
   size_t println(const char *s);
+  size_t println(int v);
 };
 extern HardwareSerial Serial;
 #endif
@@ -53,14 +55,31 @@ void dur();
 void processSerial();
 void parseAndApplyMotors(char *data);
 void setMotors(int leftPwm, int rightPwm);
+void updateMotorRamp();
+int stepTowards(int current, int target);
+void printStatus();
 
-// --- PIN TANIMLAMALARI ---
+// --- PIN TANIMLAMALARI (DEGISMEDI) ---
 const int motorA1 = 5;  // Sol Motorlar Ileri (PWM)
 const int motorA2 = 6;  // Sol Motorlar Geri  (PWM)
 const int motorB1 = 9;  // Sag Motorlar Ileri (PWM)
 const int motorB2 = 10; // Sag Motorlar Geri  (PWM)
 
-// Seri Iletisim Tamponu: paket formati [sol_pwm, sag_pwm]
+// --- 12V MOTOR GUVENLIK SINIRLARI ---
+// Donanimsal/yazilimsal mutlak ust sinir (~%68.6 duty cycle).
+// Hicbir seri komut motorlari bu degerin ustunde suremez.
+const int MAX_SAFE_PWM = 175;
+const unsigned long RAMP_INTERVAL_MS = 20;
+const int PWM_RAMP_STEP = 25; // 0 -> 175 yumusak hizlanma (~140 ms)
+
+// Rampa ve yon gecisi (zero-cross dead-time) durum degiskenleri
+int targetLeftPwm = 0;
+int targetRightPwm = 0;
+int currentLeftPwm = 0;
+int currentRightPwm = 0;
+unsigned long lastRampTime = 0;
+
+// Seri Iletisim Tamponu: paket formati <sol_pwm,sag_pwm>
 char serialBuffer[32];
 byte bufferIndex = 0;
 bool receivingPacket = false;
@@ -82,13 +101,17 @@ void setup() {
 
   // Seri iletisimi baslat (Python ile 9600 baud)
   Serial.begin(9600);
-  Serial.println("Otonom Kargo Araci PID Modu Hazir.");
+  Serial.println("Otonom Kargo Araci 12V Guvenli PID Modu Hazir (MAX_PWM=175).");
   lastCommandTime = millis();
+  lastRampTime = millis();
 }
 
 void loop() {
   // Python'dan gelen seri paketleri dinle ve isle
   processSerial();
+
+  // Yumusak PWM rampa guncellemesi (L298N ve 12V motor korumasi)
+  updateMotorRamp();
 
   // Guvenlik: Baglanti koparsa veya Python donarsa motorlari durdur
   if (millis() - lastCommandTime > TIMEOUT_MS) {
@@ -121,12 +144,25 @@ void processSerial() {
         serialBuffer[bufferIndex++] = c;
       }
     }
-    // Acil Durdurma Komutu ('B') destegi
+    // Acil Durdurma Komutu ('B') destegi (aninda fren)
     else if (c == 'B') {
       dur();
       lastCommandTime = millis();
     }
+    // Tani / Durum Sorgusu ('?')
+    else if (c == '?') {
+      printStatus();
+    }
   }
+}
+
+void printStatus() {
+  Serial.print("STATUS:MAX_PWM=");
+  Serial.print(MAX_SAFE_PWM);
+  Serial.print(",L=");
+  Serial.print(currentLeftPwm);
+  Serial.print(",R=");
+  Serial.println(currentRightPwm);
 }
 
 // Paket metnini (sol_pwm, sag_pwm) tamsayilara donustur
@@ -135,15 +171,68 @@ void parseAndApplyMotors(char *data) {
   int rightPwm = 0;
 
   if (sscanf(data, "%d,%d", &leftPwm, &rightPwm) == 2) {
-    setMotors(leftPwm, rightPwm);
+    leftPwm = constrain(leftPwm, -MAX_SAFE_PWM, MAX_SAFE_PWM);
+    rightPwm = constrain(rightPwm, -MAX_SAFE_PWM, MAX_SAFE_PWM);
+
+    // <0,0> komutu rampa beklemeden aninda durdurur
+    if (leftPwm == 0 && rightPwm == 0) {
+      dur();
+      return;
+    }
+
+    targetLeftPwm = leftPwm;
+    targetRightPwm = rightPwm;
+
+    if (millis() - lastRampTime >= RAMP_INTERVAL_MS) {
+      updateMotorRamp();
+    }
   }
 }
 
-// --- MOTOR SURME (DIFERANSIYEL HIZ VE PWM) ---
+// --- YUMUSAK RAMPA VE SIFIR-GECIS (DEAD-TIME) KONTROLU ---
+int stepTowards(int current, int target) {
+  // Dur komutu her zaman gecikmesiz uygulanir
+  if (target == 0) {
+    return 0;
+  }
+
+  // Yon degisimi: L298N shoot-through ve ters EMK pikini onlemek icin once 0'a in
+  if ((current > 0 && target < 0) || (current < 0 && target > 0)) {
+    return 0;
+  }
+
+  if (current < target) {
+    int next = current + PWM_RAMP_STEP;
+    return (next > target) ? target : next;
+  } else if (current > target) {
+    int next = current - PWM_RAMP_STEP;
+    return (next < target) ? target : next;
+  }
+  return current;
+}
+
+void updateMotorRamp() {
+  unsigned long now = millis();
+  if (now - lastRampTime < RAMP_INTERVAL_MS) {
+    return;
+  }
+  lastRampTime = now;
+
+  int nextLeft = stepTowards(currentLeftPwm, targetLeftPwm);
+  int nextRight = stepTowards(currentRightPwm, targetRightPwm);
+
+  if (nextLeft != currentLeftPwm || nextRight != currentRightPwm) {
+    currentLeftPwm = nextLeft;
+    currentRightPwm = nextRight;
+    setMotors(currentLeftPwm, currentRightPwm);
+  }
+}
+
+// --- MOTOR SURME (DIFERANSIYEL HIZ VE GUVENLI PWM) ---
 void setMotors(int leftPwm, int rightPwm) {
-  // Hizlari guvenli sinirlar icinde tut (-255 ile +255 arasi)
-  leftPwm = constrain(leftPwm, -255, 255);
-  rightPwm = constrain(rightPwm, -255, 255);
+  // Mutlak guvenlik siniri (-MAX_SAFE_PWM ile +MAX_SAFE_PWM arasi)
+  leftPwm = constrain(leftPwm, -MAX_SAFE_PWM, MAX_SAFE_PWM);
+  rightPwm = constrain(rightPwm, -MAX_SAFE_PWM, MAX_SAFE_PWM);
 
   // --- SOL MOTORLAR ---
   if (leftPwm > 0) {
@@ -171,6 +260,10 @@ void setMotors(int leftPwm, int rightPwm) {
 }
 
 void dur() {
+  targetLeftPwm = 0;
+  targetRightPwm = 0;
+  currentLeftPwm = 0;
+  currentRightPwm = 0;
   digitalWrite(motorA1, LOW);
   digitalWrite(motorA2, LOW);
   digitalWrite(motorB1, LOW);
