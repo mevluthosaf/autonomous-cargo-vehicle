@@ -1,7 +1,7 @@
 
 // =================================================================
 // Otonom Kargo Araci - L298N 12V Guvenli PWM ve PID Motor Kontrol
-// Pinler: 5, 6, 9, 10 (Arduino Uno Donanimsal PWM Pinleri)
+// Pinler: ENA=10, IN1=9, IN2=8 (Kanal A) | IN3=7, IN4=6, ENB=5 (Kanal B)
 // =================================================================
 
 #if defined(ARDUINO) && ARDUINO >= 100
@@ -59,11 +59,13 @@ void updateMotorRamp();
 int stepTowards(int current, int target);
 void printStatus();
 
-// --- PIN TANIMLAMALARI (DEGISMEDI) ---
-const int motorA1 = 5;  // Sol Motorlar Ileri (PWM)
-const int motorA2 = 6;  // Sol Motorlar Geri  (PWM)
-const int motorB1 = 9;  // Sag Motorlar Ileri (PWM)
-const int motorB2 = 10; // Sag Motorlar Geri  (PWM)
+// --- PIN TANIMLAMALARI (6-PIN L298N BAGLANTISI) ---
+const int ENA = 10; // Kanal A (Sol Motor) Hiz Kontrolu (Donanimsal PWM)
+const int IN1 = 9;  // Kanal A (Sol Motor) Yon 1
+const int IN2 = 8;  // Kanal A (Sol Motor) Yon 2
+const int IN3 = 7;  // Kanal B (Sag Motor) Yon 1
+const int IN4 = 6;  // Kanal B (Sag Motor) Yon 2
+const int ENB = 5;  // Kanal B (Sag Motor) Hiz Kontrolu (Donanimsal PWM)
 
 // --- 12V MOTOR GUVENLIK SINIRLARI ---
 // Donanimsal/yazilimsal mutlak ust sinir (~%68.6 duty cycle).
@@ -91,10 +93,12 @@ const unsigned long TIMEOUT_MS =
 
 void setup() {
   // Motor kontrol pinlerini cikis yap
-  pinMode(motorA1, OUTPUT);
-  pinMode(motorA2, OUTPUT);
-  pinMode(motorB1, OUTPUT);
-  pinMode(motorB2, OUTPUT);
+  pinMode(ENA, OUTPUT);
+  pinMode(IN1, OUTPUT);
+  pinMode(IN2, OUTPUT);
+  pinMode(IN3, OUTPUT);
+  pinMode(IN4, OUTPUT);
+  pinMode(ENB, OUTPUT);
 
   // Baslangicta motorlari tamamen durdur
   dur();
@@ -234,28 +238,34 @@ void setMotors(int leftPwm, int rightPwm) {
   leftPwm = constrain(leftPwm, -MAX_SAFE_PWM, MAX_SAFE_PWM);
   rightPwm = constrain(rightPwm, -MAX_SAFE_PWM, MAX_SAFE_PWM);
 
-  // --- SOL MOTORLAR ---
+  // --- KANAL A (SOL MOTOR): ENA=10 (PWM), IN1=9, IN2=8 ---
   if (leftPwm > 0) {
-    analogWrite(motorA1, leftPwm);
-    digitalWrite(motorA2, LOW);
+    digitalWrite(IN1, HIGH);
+    digitalWrite(IN2, LOW);
+    analogWrite(ENA, leftPwm);
   } else if (leftPwm < 0) {
-    digitalWrite(motorA1, LOW);
-    analogWrite(motorA2, abs(leftPwm));
+    digitalWrite(IN1, LOW);
+    digitalWrite(IN2, HIGH);
+    analogWrite(ENA, abs(leftPwm));
   } else {
-    digitalWrite(motorA1, LOW);
-    digitalWrite(motorA2, LOW);
+    digitalWrite(IN1, LOW);
+    digitalWrite(IN2, LOW);
+    analogWrite(ENA, 0);
   }
 
-  // --- SAG MOTORLAR ---
+  // --- KANAL B (SAG MOTOR): ENB=5 (PWM), IN3=7, IN4=6 ---
   if (rightPwm > 0) {
-    analogWrite(motorB1, rightPwm);
-    digitalWrite(motorB2, LOW);
+    digitalWrite(IN3, HIGH);
+    digitalWrite(IN4, LOW);
+    analogWrite(ENB, rightPwm);
   } else if (rightPwm < 0) {
-    digitalWrite(motorB1, LOW);
-    analogWrite(motorB2, abs(rightPwm));
+    digitalWrite(IN3, LOW);
+    digitalWrite(IN4, HIGH);
+    analogWrite(ENB, abs(rightPwm));
   } else {
-    digitalWrite(motorB1, LOW);
-    digitalWrite(motorB2, LOW);
+    digitalWrite(IN3, LOW);
+    digitalWrite(IN4, LOW);
+    analogWrite(ENB, 0);
   }
 }
 
@@ -264,8 +274,10 @@ void dur() {
   targetRightPwm = 0;
   currentLeftPwm = 0;
   currentRightPwm = 0;
-  digitalWrite(motorA1, LOW);
-  digitalWrite(motorA2, LOW);
-  digitalWrite(motorB1, LOW);
-  digitalWrite(motorB2, LOW);
+  analogWrite(ENA, 0);
+  analogWrite(ENB, 0);
+  digitalWrite(IN1, LOW);
+  digitalWrite(IN2, LOW);
+  digitalWrite(IN3, LOW);
+  digitalWrite(IN4, LOW);
 }

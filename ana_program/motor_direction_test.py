@@ -1,10 +1,10 @@
 """
 Interactive 12V Motor Direction Test & Calibration Wizard.
 
-Tests Arduino L298N channel A (pins 5, 6) and channel B (pins 9, 10) at low,
-safe PWM (<= TEST_MAX_PWM = 140), diagnoses swapped channels or reversed
-polarity, prints both physical L298N wiring fixes and saves software polarity
-settings to `ana_program/motor_config.json`.
+Tests Arduino L298N channel A (ENA=10, IN1=9, IN2=8) and channel B
+(ENB=5, IN3=7, IN4=6) at low, safe PWM (<= TEST_MAX_PWM = 140), diagnoses
+swapped channels or reversed polarity, prints both physical L298N wiring fixes
+and saves software polarity settings to `ana_program/motor_config.json`.
 """
 
 from __future__ import annotations
@@ -99,7 +99,7 @@ def _print_wiring_advice(new_cfg: MotorConfig) -> None:
     print("\n" + "-" * 60)
     print("FIZIKSEL L298N KABLOLAMA ONERISI (Isterseniz kablolarla duzeltin):")
     if new_cfg.swap_left_right:
-        print("  - Kanal A (pin 5-6 / OUT1-OUT2) ile Kanal B (pin 9-10 / OUT3-OUT4)")
+        print("  - Kanal A (ENA:10, IN1:9, IN2:8 / OUT1-OUT2) ile Kanal B (ENB:5, IN3:7, IN4:6 / OUT3-OUT4)")
         print("    yer degistirmis! Sol motor kablolarini OUT1-OUT2'ye, sag motor")
         print("    kablolarini OUT3-OUT4'e alin.")
     if new_cfg.invert_left:
@@ -125,7 +125,7 @@ def run_calibration_wizard(
     print("=" * 60)
     print(f"Test gucu: {test_pwm} PWM | Sure: {duration_s:.1f} saniye")
     print("Aracin tekerleklerinin YERDEN KESIK oldugundan emin olun!")
-    input("Hazir oldugunuzda Enter'a basin (Kanal A / Pin 5-6 test edilecek)...")
+    input("Hazir oldugunuzda Enter'a basin (Kanal A: ENA=10, IN1=9, IN2=8 test edilecek)...")
 
     print(f"\n[ADIM 1/2] HAM Kanal A komutu gonderiliyor: <+{test_pwm},0>")
     pulse_motors(ser, test_pwm, 0, duration_s, use_raw=True, sim=sim)
@@ -141,12 +141,12 @@ def run_calibration_wizard(
     if ch_a == "5":
         print("\n[-] Kanal A donmedi. Kontrol listesi:")
         print("    - XL4016 #2 cikis voltaji 10.0V-11.0V mu?")
-        print("    - L298N ENA / ENB jumper'lari takili mi?")
+        print("    - ENA=10, IN1=9, IN2=8 kablolari saglam mi?")
         print("    - Arduino GND ile L298N GND ortak bagli mi?")
-        print("    - Arduino pin 5-6 kablolari saglam mi?")
+        print("    - Test PWM'ini artirmayi deneyin (orn. --pwm 140).")
         return config
 
-    input("\nSimdi Enter'a basin (Kanal B / Pin 9-10 test edilecek)...")
+    input("\nSimdi Enter'a basin (Kanal B: ENB=5, IN3=7, IN4=6 test edilecek)...")
     print(f"\n[ADIM 2/2] HAM Kanal B komutu gonderiliyor: <0,+{test_pwm}>")
     pulse_motors(ser, 0, test_pwm, duration_s, use_raw=True, sim=sim)
 
@@ -159,7 +159,7 @@ def run_calibration_wizard(
     ch_b = _ask_choice("Seciminiz (1-3): ", ("1", "2", "3"))
 
     if ch_b == "3":
-        print("\n[-] Kanal B donmedi. L298N OUT3-OUT4 ve Arduino pin 9-10 kablolarini kontrol edin.")
+        print("\n[-] Kanal B donmedi. L298N OUT3-OUT4 ve ENB=5, IN3=7, IN4=6 kablolarini kontrol edin.")
         return config
 
     swap_lr = not ch_a_is_left
@@ -182,8 +182,8 @@ def run_calibration_wizard(
 
     print("\n[+] Hesaplanan kalibrasyon:")
     print(f"    swap_left_right = {new_cfg.swap_left_right}")
-    print(f"    invert_left     = {new_cfg.invert_left}  (Kanal A / pin 5-6)")
-    print(f"    invert_right    = {new_cfg.invert_right}  (Kanal B / pin 9-10)")
+    print(f"    invert_left     = {new_cfg.invert_left}  (Kanal A / ENA:10, IN1:9, IN2:8)")
+    print(f"    invert_right    = {new_cfg.invert_right}  (Kanal B / ENB:5, IN3:7, IN4:6)")
     print(f"    max_pwm         = {new_cfg.max_pwm} (Hard limit: {HARD_MAX_PWM})")
 
     _print_wiring_advice(new_cfg)
