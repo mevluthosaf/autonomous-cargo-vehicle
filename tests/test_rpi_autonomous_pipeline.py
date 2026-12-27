@@ -693,6 +693,24 @@ class TestGamepadController(unittest.TestCase):
             self.pad.handle_axis_event(7, 0.0)
         self.assertEqual(self.pad.get_snapshot().current_max_pwm, expected_max + 20)
 
+    def test_back_plus_start_combo_requests_safe_quit(self):
+        # Single press of Back (6) or Start (7) must NOT quit
+        self.pad.handle_button_event(6, True)
+        self.pad.handle_button_event(6, False)
+        self.assertFalse(self.pad.get_snapshot().quit_requested)
+
+        self.pad.handle_button_event(7, True)
+        self.pad.handle_button_event(7, False)
+        self.assertFalse(self.pad.get_snapshot().quit_requested)
+
+        # Holding Back (6) + pressing Start (7) -> triggers safe ESTOP + quit_requested
+        self.pad.handle_button_event(6, True)
+        self.pad.handle_button_event(7, True)
+        snap = self.pad.get_snapshot()
+        self.assertTrue(snap.quit_requested)
+        self.assertEqual(snap.mode, ControlMode.ESTOP)
+        self.assertEqual((snap.manual_left_pwm, snap.manual_right_pwm), (0, 0))
+
 
 class TestDualDisplayUI(unittest.TestCase):
     def _sample_telemetry(self):

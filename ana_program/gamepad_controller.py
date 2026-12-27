@@ -162,6 +162,7 @@ class GamepadSnapshot:
     ui_toggle_count: int = 0
     sensor_sync_count: int = 0
     current_max_pwm: int = HARD_MAX_PWM
+    quit_requested: bool = False
 
 
 def _shape_axis(value: float, deadzone: float = 0.15) -> float:
@@ -250,6 +251,7 @@ class GamepadController:
         self._ui_toggle_count: int = 0
         self._sensor_sync_count: int = 0
         self._last_dpad_y_dir: int = 0  # -1=up, 0=neutral, +1=down (edge trigger)
+        self._quit_requested: bool = False
 
     def start(self) -> None:
         with self._lock:
@@ -342,6 +344,7 @@ class GamepadController:
                 ui_toggle_count=self._ui_toggle_count,
                 sensor_sync_count=self._sensor_sync_count,
                 current_max_pwm=self.max_pwm,
+                quit_requested=self._quit_requested,
             )
 
     def handle_axis_event(self, axis_idx: int, norm_value: float, is_init: bool = False) -> None:
@@ -389,6 +392,19 @@ class GamepadController:
 
             if self.debug_events:
                 print(f"[GAMEPAD] BTN {btn_idx} BASILDI (mode={self._mode})")
+
+            # 0. Safe 2-button combo: Back/View + Start -> instant brake + graceful program exit
+            if (
+                p.btn_toggle_ui is not None
+                and p.btn_toggle_auto_alt is not None
+                and self._buttons.get(p.btn_toggle_ui, False)
+                and self._buttons.get(p.btn_toggle_auto_alt, False)
+            ):
+                self._quit_requested = True
+                self._mode = ControlMode.ESTOP
+                self._estop_reason = "GAMEPAD CIKIS"
+                self._last_event_text = "PROGRAM KAPATILIYOR (Back+Start)"
+                return
 
             # 1. Emergency stop ALWAYS has highest priority
             if btn_idx == p.btn_estop:

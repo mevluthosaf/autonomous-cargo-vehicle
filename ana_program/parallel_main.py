@@ -961,7 +961,7 @@ def main():
     print(">>> RASPBERRY PI 5 - HIBRIT OTONOM SURUS & CIFT MODLU EKRAN <<<")
     print(">>> Arayüz değiştirme: Ekrana DOKUN | Gamepad Back/R3 | 'm' / Space <<<")
     print(">>> Sensör senkron (eğim + pusula): Gamepad L3 | 'l' <<<")
-    print(">>> Kapatmak için 'q', Pusula kalibrasyonu için 'c' <<<")
+    print(">>> Kapatmak için: Gamepad Back+Start | 'q' <<<")
     print("=" * 65)
 
     initial_display = DisplayMode.EYES if args.display_mode == "eyes" else DisplayMode.COCKPIT
@@ -1036,6 +1036,14 @@ def main():
 
             # 0. Gamepad Durumunu Oku ve Mod Geçişlerini Yönet
             pad_snap = gamepad.get_snapshot() if gamepad is not None else None
+            if pad_snap is not None and pad_snap.quit_requested:
+                print("\n[*] Gamepad komutu (Back+Start) ile program güvenle sonlandırılıyor...")
+                if arduino:
+                    try:
+                        arduino.write(b"B<0,0>\n")
+                    except Exception:
+                        pass
+                break
             if pad_snap is not None:
                 control_mode = pad_snap.mode
                 gamepad_connected = pad_snap.connected
