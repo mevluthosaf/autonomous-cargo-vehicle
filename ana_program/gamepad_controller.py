@@ -34,14 +34,14 @@ JS_EVENT_AXIS = 0x02
 JS_EVENT_INIT = 0x80
 JS_EVENT_SIZE = 8  # struct js_event { __u32 time; __s16 value; __u8 type; __u8 number; }
 
-# Manual speed tier caps & proportional ratios (strictly <= HARD_MAX_PWM = 215)
-SPEED_TIER_SLOW = 117
-SPEED_TIER_NORMAL = 172
+# Manual speed tier caps & proportional ratios (tuned for XL4016 14.0V, strictly <= HARD_MAX_PWM = 220)
+SPEED_TIER_SLOW = 120
+SPEED_TIER_NORMAL = 176
 SPEED_TIER_FAST = HARD_MAX_PWM
 
-MIN_ADJUSTABLE_MAX_PWM = 75
+MIN_ADJUSTABLE_MAX_PWM = 80
 DPAD_PWM_STEP = 10
-SLOW_TIER_RATIO = SPEED_TIER_SLOW / float(HARD_MAX_PWM)      # ~0.544
+SLOW_TIER_RATIO = SPEED_TIER_SLOW / float(HARD_MAX_PWM)      # ~0.545
 NORMAL_TIER_RATIO = SPEED_TIER_NORMAL / float(HARD_MAX_PWM)  # 0.800
 FAST_TIER_RATIO = 1.0                                        # 1.000
 
@@ -181,7 +181,7 @@ def compute_manual_pwm(
     speed_cap: int = SPEED_TIER_NORMAL,
     deadzone: float = 0.15,
     min_move_pwm: int = DEFAULT_MIN_SPEED,
-    turn_gain: float = 0.75,
+    turn_gain: float = 0.90,
 ) -> Tuple[int, int]:
     """
     Differential arcade mixing with deadzone shaping and strict power ceiling.

@@ -18,12 +18,12 @@ import os
 from typing import Optional, Tuple
 
 
-# Absolute software PWM ceiling (~84.3% of 255 — safe system max for 12V motors on XL4016 11V + L298N).
+# Absolute software PWM ceiling (~86.3% of 255 -> ~10.2V effective at XL4016 14.0V after L298N drop).
 # Matches MAX_SAFE_PWM in Arduino firmware so motors NEVER reach full 255 / 12V power.
-HARD_MAX_PWM = 215
+HARD_MAX_PWM = 220
 TEST_MAX_PWM = 140
 DEFAULT_BASE_SPEED = 145
-DEFAULT_MIN_SPEED = 45
+DEFAULT_MIN_SPEED = 65
 
 DEFAULT_CONFIG_PATH = os.path.join(
     os.path.dirname(os.path.abspath(__file__)),

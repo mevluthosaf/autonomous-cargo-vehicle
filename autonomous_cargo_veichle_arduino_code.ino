@@ -5,36 +5,38 @@
 // =================================================================
 
 // --- PIN TANIMLAMALARI (6-PIN L298N + HC-SR04) ---
-const int ENA = 10;     // Kanal A (Sol Motor) Hiz Kontrolu (Donanimsal PWM)
-const int IN1 = 9;      // Kanal A (Sol Motor) Yon 1
-const int IN2 = 8;      // Kanal A (Sol Motor) Yon 2
-const int IN3 = 7;      // Kanal B (Sag Motor) Yon 1
-const int IN4 = 6;      // Kanal B (Sag Motor) Yon 2
-const int ENB = 5;      // Kanal B (Sag Motor) Hiz Kontrolu (Donanimsal PWM)
+const int ENA = 10; // Kanal A (Sol Motor) Hiz Kontrolu (Donanimsal PWM)
+const int IN1 = 9;  // Kanal A (Sol Motor) Yon 1
+const int IN2 = 8;  // Kanal A (Sol Motor) Yon 2
+const int IN3 = 7;  // Kanal B (Sag Motor) Yon 1
+const int IN4 = 6;  // Kanal B (Sag Motor) Yon 2
+const int ENB = 5;  // Kanal B (Sag Motor) Hiz Kontrolu (Donanimsal PWM)
 
 const int TRIG_PIN = 12; // HC-SR04 Trigger Pini
 const int ECHO_PIN = 11; // HC-SR04 Echo Pini
 
 // --- HC-SR04 ENGEL KORUMA AYARLARI ---
 const unsigned long SENSOR_INTERVAL_MS = 100; // 10 Hz olcum
-const unsigned long ECHO_TIMEOUT_US = 12000;  // ~200 cm max menzil (bloklamayi onler)
-const int OBSTACLE_STOP_CM = 30;              // <= 30 cm: ileri hareketi durdur
-const int OBSTACLE_CLEAR_CM = 40;             // >= 40 cm: engel kalkti (histerezis)
-const byte OBSTACLE_CONFIRM_COUNT = 2;        // Gurultu filtresi (2 ardisik okuma)
+const unsigned long ECHO_TIMEOUT_US =
+    12000;                             // ~200 cm max menzil (bloklamayi onler)
+const int OBSTACLE_STOP_CM = 35;       // <= 35 cm: ileri hareketi durdur (14V hiz payi)
+const int OBSTACLE_CLEAR_CM = 45;      // >= 45 cm: engel kalkti (histerezis)
+const byte OBSTACLE_CONFIRM_COUNT = 2; // Gurultu filtresi (2 ardisik okuma)
 
 unsigned long lastSensorTime = 0;
 int lastDistanceCm = 999;
 bool obstacleBlocked = false;
 byte obstacleHitCount = 0;
 byte obstacleClearCount = 0;
-bool manualMode = false; // 'M' = Manuel (sensor durdurmaz), 'A' = Otonom (sensor aktif)
+bool manualMode =
+    false; // 'M' = Manuel (sensor durdurmaz), 'A' = Otonom (sensor aktif)
 
-// --- 12V MOTOR GUVENLIK SINIRLARI ---
-// Donanimsal/yazilimsal guvenli sistem ust siniri (~%84.3 duty cycle).
-// Hicbir seri komut motorlari bu degerin ustunde (tam 255 gucte) suremez.
-const int MAX_SAFE_PWM = 215;
+// --- 12V MOTOR GUVENLIK SINIRLARI (XL4016 = 14.0V ICIN OPTIMIZE) ---
+// Donanimsal/yazilimsal guvenli sistem ust siniri (~%86.3 duty cycle -> ~10.2V efektif).
+// Hicbir seri komut motorlari bu degerin ustunde (tam 255 / 12V gucte) suremez.
+const int MAX_SAFE_PWM = 220;
 const unsigned long RAMP_INTERVAL_MS = 20;
-const int PWM_RAMP_STEP = 25; // 0 -> 175 yumusak hizlanma (~140 ms)
+const int PWM_RAMP_STEP = 30; // 0 -> 220 seri ve guvenli hizlanma (~145 ms)
 
 // Rampa ve yon gecisi (zero-cross dead-time) durum degiskenleri
 int targetLeftPwm = 0;
@@ -72,7 +74,8 @@ void setup() {
 
   // Seri iletisimi baslat (Python ile 9600 baud)
   Serial.begin(9600);
-  Serial.println("Otonom Kargo Araci 12V Guvenli PID + HC-SR04 Hazir (MAX_PWM=215).");
+  Serial.println(
+      "Otonom Kargo Araci 12V Guvenli PID + HC-SR04 Hazir (MAX_PWM=220).");
   lastCommandTime = millis();
   lastRampTime = millis();
   lastSensorTime = millis();
@@ -186,8 +189,10 @@ void updateUltrasonic() {
     }
     if (obstacleHitCount >= OBSTACLE_CONFIRM_COUNT) {
       obstacleBlocked = true;
-      // Yalnizca OTONOM modda on engel varken ileri hareketi durdur (manuel/gamepad'de durdurma)
-      if (!manualMode && ((targetLeftPwm + targetRightPwm) > 0 || (currentLeftPwm + currentRightPwm) > 0)) {
+      // Yalnizca OTONOM modda on engel varken ileri hareketi durdur
+      // (manuel/gamepad'de durdurma)
+      if (!manualMode && ((targetLeftPwm + targetRightPwm) > 0 ||
+                          (currentLeftPwm + currentRightPwm) > 0)) {
         dur();
       }
     }
@@ -239,7 +244,8 @@ int stepTowards(int current, int target) {
     return 0;
   }
 
-  // Yon degisimi: L298N shoot-through ve ters EMK pikini onlemek icin once 0'a in
+  // Yon degisimi: L298N shoot-through ve ters EMK pikini onlemek icin once 0'a
+  // in
   if ((current > 0 && target < 0) || (current < 0 && target > 0)) {
     return 0;
   }

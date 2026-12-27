@@ -2,7 +2,7 @@
   "invert_left": false,
   "invert_right": false,
   "swap_left_right": true,
-  "max_pwm": 215,
+  "max_pwm": 220,
   "gamepad_profile": "standard",
   "pitch_offset_deg": -15.0,
   "roll_offset_deg": -0.1
