@@ -31,12 +31,12 @@ byte obstacleClearCount = 0;
 bool manualMode =
     false; // 'M' = Manuel (sensor durdurmaz), 'A' = Otonom (sensor aktif)
 
-// --- 12V MOTOR GUVENLIK SINIRLARI (XL4016 = 14.0V ICIN OPTIMIZE) ---
-// Donanimsal/yazilimsal guvenli sistem ust siniri (~%86.3 duty cycle -> ~10.2V efektif).
-// Hicbir seri komut motorlari bu degerin ustunde (tam 255 / 12V gucte) suremez.
-const int MAX_SAFE_PWM = 220;
+// --- 12V MOTOR GUVENLIK SINIRLARI (XL4016 = 14.0V MAKSIMUM PERFORMANS) ---
+// En yuksek guvenli ust sinir (245/255 = ~%96.1 duty cycle -> ~11.3V efektif).
+// 255 tam acik sinirinin hemen altinda kalir, ters gecis korumasi aktiftir.
+const int MAX_SAFE_PWM = 245;
 const unsigned long RAMP_INTERVAL_MS = 20;
-const int PWM_RAMP_STEP = 30; // 0 -> 220 seri ve guvenli hizlanma (~145 ms)
+const int PWM_RAMP_STEP = 35; // 0 -> 245 seri ve guvenli hizlanma (~140 ms)
 
 // Rampa ve yon gecisi (zero-cross dead-time) durum degiskenleri
 int targetLeftPwm = 0;
@@ -75,7 +75,7 @@ void setup() {
   // Seri iletisimi baslat (Python ile 9600 baud)
   Serial.begin(9600);
   Serial.println(
-      "Otonom Kargo Araci 12V Guvenli PID + HC-SR04 Hazir (MAX_PWM=220).");
+      "Otonom Kargo Araci 12V Guvenli PID + HC-SR04 Hazir (MAX_PWM=245).");
   lastCommandTime = millis();
   lastRampTime = millis();
   lastSensorTime = millis();
