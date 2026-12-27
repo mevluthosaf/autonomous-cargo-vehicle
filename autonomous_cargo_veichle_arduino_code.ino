@@ -18,8 +18,9 @@ const int ECHO_PIN = 11; // HC-SR04 Echo Pini
 // --- HC-SR04 ENGEL KORUMA AYARLARI ---
 const unsigned long SENSOR_INTERVAL_MS = 100; // 10 Hz olcum
 const unsigned long ECHO_TIMEOUT_US =
-    12000;                             // ~200 cm max menzil (bloklamayi onler)
-const int OBSTACLE_STOP_CM = 35;       // <= 35 cm: ileri hareketi durdur (14V hiz payi)
+    12000; // ~200 cm max menzil (bloklamayi onler)
+const int OBSTACLE_STOP_CM =
+    35; // <= 35 cm: ileri hareketi durdur (14V hiz payi)
 const int OBSTACLE_CLEAR_CM = 45;      // >= 45 cm: engel kalkti (histerezis)
 const byte OBSTACLE_CONFIRM_COUNT = 2; // Gurultu filtresi (2 ardisik okuma)
 
