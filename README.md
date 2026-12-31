@@ -218,13 +218,9 @@ Open `mobile/AutonomusCargoApp` (Customer/Admin app) and `mobile/Android_sensor_
 
 ### Perception & Onboard Monitoring
 
-| Real-Time U-Net Bike-Path Segmentation | YOLOv8n Traffic Sign & Light Detection |
-| :---: | :---: |
-| ![U-Net Segmentation](assets/segmentation_live.png) | ![YOLOv8 Detection](assets/yolo_detection.png) |
-
-| Onboard Live Dashboard (Software View) | Vehicle Front View & Onboard Display |
-| :---: | :---: |
-| ![Dashboard Preview](assets/dashboard_preview.png) | ![Onboard Display](assets/vehicle_onboard_ui.jpg) |
+| Real-Time U-Net Bike-Path Segmentation | YOLOv8n Traffic Sign & Light Detection | Vehicle Front View & Onboard Display |
+| :---: | :---: | :---: |
+| ![U-Net Segmentation](assets/segmentation_live.png) | ![YOLOv8 Detection](assets/yolo_detection.png) | ![Onboard Display](assets/vehicle_onboard_ui.jpg) |
 
 ### Mobile Companion Applications
 
