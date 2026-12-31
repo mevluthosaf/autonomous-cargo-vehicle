@@ -243,6 +243,6 @@ Open `mobile/AutonomusCargoApp` (Customer/Admin app) and `mobile/Android_sensor_
 
 ## 👥 Project Team & Supervisor
 
-* **Developers:** Burak Güdücü & Mevlüt Hoşaf
+* **Developers:** Zeliha Önel & Mevlüt Hoşaf & Burak Güdücü
 * **Academic Advisor:** Assoc. Prof. Dr. Ömer Kaan Baykan
 * **Institution:** Konya Technical University — Department of Computer Engineering
